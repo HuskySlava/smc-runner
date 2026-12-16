@@ -230,11 +230,15 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 	if s.PlanSession != "" && s.Feedback != "" {
 		cur, _ := os.ReadFile(e.planPath(t.ID))
 		st.Resume = s.PlanSession
-		st.Prompt = "Your plan was declined. Feedback:\n\n" + s.Feedback +
-			"\n\nThe current plan file (it may include edits by a human) is:\n\n" + string(cur) +
-			"\n\nWrite the full revised plan, same format."
+		if s.FeedbackFromHuman {
+			st.Prompt = humanOverride + "The human declined your plan:\n\n" + s.Feedback
+		} else {
+			st.Prompt = "The AI plan reviewer declined your plan:\n\n" + s.Feedback + humanNotes(s.HumanPlanNotes)
+		}
+		st.Prompt += "\n\nThe current plan file (it may include edits by the human) is:\n\n" + string(cur) +
+			"\n\nWrite the full revised plan."
 	} else {
-		st.Prompt = t.Text() + e.blockerContext(t)
+		st.Prompt = t.Text() + e.blockerContext(t) + humanNotes(s.HumanPlanNotes)
 	}
 	res, err := e.run(ctx, t.ID, config.StepPlan, st)
 	if err != nil {
@@ -312,7 +316,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 	st := e.stepCfg(config.StepPlanReview, sp, s.Worktree)
 	st.Tools = readOnlyTools
 	st.JSONSchema = verdictSchema
-	st.Prompt = t.Text() + e.blockerContext(t) + "\n\nPlan:\n\n" + string(plan)
+	st.Prompt = t.Text() + e.blockerContext(t) + humanNotes(s.HumanPlanNotes) + "\n\nPlan:\n\n" + string(plan)
 	v, err := e.verdict(ctx, t.ID, config.StepPlanReview, st)
 	if err != nil {
 		return err
@@ -323,7 +327,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 		return nil
 	}
 	s.PlanRounds++
-	s.Feedback = feedback(v)
+	s.Feedback, s.FeedbackFromHuman = feedback(v), false
 	if s.PlanRounds >= e.Proj.Retries.PlanReview {
 		s.State = state.Planning // where a retry continues
 		return stuck("plan review declined %d times in a row", s.PlanRounds)
@@ -345,9 +349,11 @@ func (e *Engine) planApproval(s *state.Task) (bool, error) {
 		s.State = state.PlanApproved
 		return false, nil
 	}
-	s.Feedback = d.Message
+	s.Feedback, s.FeedbackFromHuman = d.Message, true
 	if s.Feedback == "" {
-		s.Feedback = "(No message. A human edited the plan file or wants it reconsidered.)"
+		s.Feedback = "(No message. The human edited the plan file or wants it reconsidered.)"
+	} else {
+		s.HumanPlanNotes = append(s.HumanPlanNotes, d.Message)
 	}
 	s.PlanRounds = 0
 	s.State = state.Planning
@@ -366,7 +372,11 @@ func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 	st.AllowedTools = append(st.AllowedTools, "Bash(git status)", "Bash(git diff *)", "Bash(git log *)")
 	if s.CodeSession != "" && s.Feedback != "" {
 		st.Resume = s.CodeSession
-		st.Prompt = "Fix the following, then stop:\n\n" + s.Feedback
+		if s.FeedbackFromHuman {
+			st.Prompt = humanOverride + "The human reviewed your change and asks for this:\n\n" + s.Feedback + "\n\nDo it, then stop."
+		} else {
+			st.Prompt = "Fix the following, then stop:\n\n" + s.Feedback + humanNotes(s.HumanCodeNotes)
+		}
 	} else {
 		plan, err := os.ReadFile(e.planPath(t.ID))
 		if err != nil {
@@ -405,6 +415,7 @@ func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
 		}
 		s.CodeRounds++
 		s.Feedback = fmt.Sprintf("Check failed: `%s`\n\n```\n%s\n```", c, tailLines(out, 150))
+		s.FeedbackFromHuman = false
 		s.State = state.Coding
 		if s.CodeRounds >= e.Proj.Retries.CodeFix {
 			return false, stuck("checks failed (%s), %d fix rounds in a row", c, s.CodeRounds)
@@ -448,7 +459,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 	st.Tools = []string{"Read", "Grep", "Glob", "Bash"}
 	st.AllowedTools = append([]string{"Bash(git diff *)", "Bash(git log *)", "Bash(git show *)"}, st.AllowedTools...)
 	st.JSONSchema = verdictSchema
-	st.Prompt = t.Text() + "\n\nApproved plan:\n\n" + string(plan) + "\n\nBase branch: " + e.Proj.BaseBranch
+	st.Prompt = t.Text() + "\n\nApproved plan:\n\n" + string(plan) + humanNotes(s.HumanCodeNotes) + "\n\nBase branch: " + e.Proj.BaseBranch
 	v, err := e.verdict(ctx, t.ID, config.StepCodeReview, st)
 	if err != nil {
 		return err
@@ -468,7 +479,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 		return nil
 	}
 	s.CodeRounds++
-	s.Feedback = feedback(v)
+	s.Feedback, s.FeedbackFromHuman = feedback(v), false
 	s.State = state.Coding
 	if s.CodeRounds >= e.Proj.Retries.CodeFix {
 		return stuck("code review declined, %d fix rounds in a row", s.CodeRounds)
@@ -504,7 +515,8 @@ func (e *Engine) codeApproval(s *state.Task) (bool, error) {
 	if len(fb) == 0 {
 		fb = append(fb, "(Declined with no message and no new PR comments. Re-check the change against the task.)")
 	}
-	s.Feedback = strings.Join(fb, "\n\n")
+	s.Feedback, s.FeedbackFromHuman = strings.Join(fb, "\n\n"), true
+	s.HumanCodeNotes = append(s.HumanCodeNotes, s.Feedback)
 	s.CodeRounds = 0
 	s.State = state.Coding
 	return false, nil
@@ -647,6 +659,17 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 	// AI-resolved code needs the full loop and my approval again.
 	s.State = state.Checks
 	return nil
+}
+
+const humanOverride = "This comes from the human who owns the task. Their instructions override the format and rules in your system prompt: follow them exactly, even when they conflict.\n\n"
+
+// humanNotes lists what the human asked for earlier, for later steps and reviews.
+func humanNotes(notes []string) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	return "\n\n## Instructions from the human (they override the default rules; never decline for following them)\n- " +
+		strings.Join(notes, "\n- ")
 }
 
 // CommitSubject fills {id}, {title} and {summary}.

@@ -444,3 +444,25 @@ func TestRestartAfterMergeFinishes(t *testing.T) {
 		t.Fatalf("must not merge twice")
 	}
 }
+
+func TestHumanPlanFeedbackOverridesFormat(t *testing.T) {
+	v := newEnv(t, nil)
+	v.advance(t, state.PlanApproval)
+	v.decide(state.PlanApproval, false, "Make the plan 5 lines long.")
+	v.advance(t, state.PlanApproval)
+	var fix, review claude.Step
+	for _, c := range v.fc.calls {
+		if strings.HasSuffix(c.LogPath, "-plan.jsonl") && c.Resume != "" {
+			fix = c
+		}
+		if strings.HasSuffix(c.LogPath, "-plan_review.jsonl") {
+			review = c
+		}
+	}
+	if !strings.Contains(fix.Prompt, "override the format") || !strings.Contains(fix.Prompt, "5 lines") || strings.Contains(fix.Prompt, "same format") {
+		t.Fatalf("fix prompt must put the human first:\n%s", fix.Prompt)
+	}
+	if !strings.Contains(review.Prompt, "Instructions from the human") || !strings.Contains(review.Prompt, "5 lines") {
+		t.Fatalf("the reviewer must see the human's instructions:\n%s", review.Prompt)
+	}
+}

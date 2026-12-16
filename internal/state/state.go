@@ -51,7 +51,12 @@ type Task struct {
 	CodeSession string `json:"code_session,omitempty"`
 	CodeRounds  int    `json:"code_rounds,omitempty"` // check failures + AI code review declines in a row
 
-	Feedback string `json:"feedback,omitempty"` // input for the next fix
+	Feedback          string `json:"feedback,omitempty"`            // input for the next fix
+	FeedbackFromHuman bool   `json:"feedback_from_human,omitempty"` // it overrides the step's default rules
+
+	// Everything I asked for when declining; later steps and reviews must honor it.
+	HumanPlanNotes []string `json:"human_plan_notes,omitempty"`
+	HumanCodeNotes []string `json:"human_code_notes,omitempty"`
 
 	ConflictTries int `json:"conflict_tries,omitempty"` // AI conflict resolutions since my last approval
 

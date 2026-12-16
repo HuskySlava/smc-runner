@@ -60,6 +60,7 @@ func (p *Project) Retry(id, hint string) error {
 	}
 	if hint = strings.TrimSpace(hint); hint != "" {
 		s.Feedback = strings.TrimSpace(s.Feedback + "\n\nHint from the human: " + hint)
+		s.FeedbackFromHuman = true
 	}
 	if err := p.Store.Put(s); err != nil {
 		return err

@@ -314,6 +314,7 @@ func retry(dir, id, hint string) error {
 	s.State, s.Reason, s.PlanRounds, s.CodeRounds = s.StuckFrom, "", 0, 0
 	if hint != "" {
 		s.Feedback = strings.TrimSpace(s.Feedback + "\n\nHint from the human: " + hint)
+		s.FeedbackFromHuman = true
 	}
 	if err := p.store.Put(s); err != nil {
 		return err
