@@ -66,3 +66,19 @@ func TestCreateDraftPRAndComment(t *testing.T) {
 		t.Fatalf("comment must carry the marker: %s", b)
 	}
 }
+
+func TestCreateDraftPRReusesExisting(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$1 $2" in
+  "pr create") echo "a pull request for branch \"smc/SA-1\" into branch \"main\" already exists" >&2; exit 1 ;;
+  "pr view") echo '{"number":5,"url":"https://github.com/me/r/pull/5","isDraft":false}' ;;
+esac
+`
+	bin := filepath.Join(dir, "gh")
+	os.WriteFile(bin, []byte(script), 0o755)
+	n, url, draft, err := GH{Bin: bin}.CreateDraftPR(dir, "main", "smc/SA-1", "t", "b")
+	if err != nil || n != 5 || draft || !strings.HasSuffix(url, "/5") {
+		t.Fatalf("got %d %q %v %v", n, url, draft, err)
+	}
+}

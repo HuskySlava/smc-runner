@@ -77,6 +77,9 @@ func (h *fakeHost) HumanComments(string, int, time.Time) ([]github.Comment, erro
 	return h.human, nil
 }
 func (h *fakeHost) Mergeable(string, int) (bool, string, error) {
+	if h.merged > 0 {
+		return false, "MERGED/UNKNOWN/UNKNOWN", nil
+	}
 	return true, "OPEN/MERGEABLE/CLEAN", nil
 }
 func (h *fakeHost) SquashMerge(_ string, _ int, subject, _ string) error {
@@ -424,5 +427,20 @@ func TestSlotsLimitConcurrency(t *testing.T) {
 	l.release()
 	if l.InUse() != 0 {
 		t.Fatal("slot should be free")
+	}
+}
+
+func TestRestartAfterMergeFinishes(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+	// Merge goes through on GitHub, but we "crash" before saving Done.
+	v.advance(t, state.Done)
+	s, _ := v.e.Store.Get("SA-1")
+	s.State = state.Merging
+	v.e.Store.Put(s)
+	before := v.host.merged
+	s = v.advance(t, state.Done)
+	if v.host.merged != before {
+		t.Fatalf("must not merge twice")
 	}
 }

@@ -70,6 +70,22 @@ func (g GH) CreateDraftPR(dir, base, branch, title, body string) (int, string, b
 		draft = false
 		out, err = g.run(dir, body, args...)
 	}
+	if err != nil && strings.Contains(err.Error(), "already exists") {
+		// Restart after creating it: reuse the open PR for the branch.
+		out, verr := g.run(dir, "", "pr", "view", branch, "--json", "number,url,isDraft")
+		if verr != nil {
+			return 0, "", false, err
+		}
+		var v struct {
+			Number  int    `json:"number"`
+			URL     string `json:"url"`
+			IsDraft bool   `json:"isDraft"`
+		}
+		if json.Unmarshal([]byte(out), &v) != nil || v.Number == 0 {
+			return 0, "", false, err
+		}
+		return v.Number, v.URL, v.IsDraft, nil
+	}
 	if err != nil {
 		return 0, "", false, err
 	}

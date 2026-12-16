@@ -516,6 +516,15 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
 
+	// Restart after the merge went through: just finish up.
+	if _, status, err := e.Host.Mergeable(repo, s.PRNumber); err == nil && strings.HasPrefix(status, "MERGED") {
+		e.say("%s: PR already merged; cleaning up", t.ID)
+		e.cleanup(t, s)
+		return nil
+	}
+	if git.MergeInProgress(s.Worktree) {
+		git.AbortMerge(s.Worktree) // a resolve was interrupted; start it over
+	}
 	if err := git.Fetch(s.Worktree); err != nil {
 		return stuck("fetch: %v", err)
 	}
@@ -549,7 +558,7 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 
 	var status string
 	for i := range 5 {
-		ok, st, err := e.Host.Mergeable(s.Worktree, s.PRNumber)
+		ok, st, err := e.Host.Mergeable(repo, s.PRNumber)
 		if err != nil {
 			return stuck("check mergeable: %v", err)
 		}
@@ -564,10 +573,17 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 			return err
 		}
 	}
-	if err := e.Host.SquashMerge(s.Worktree, s.PRNumber, subject, ""); err != nil {
+	if err := e.Host.SquashMerge(repo, s.PRNumber, subject, ""); err != nil {
 		return stuck("merge (%s): %v", status, err)
 	}
 	e.say("%s: merged as %q", t.ID, subject)
+	e.cleanup(t, s)
+	return nil
+}
+
+// cleanup removes the branch and worktree after the merge and marks done.
+func (e *Engine) cleanup(t *task.Task, s *state.Task) {
+	repo := e.repoDir(t)
 	if err := git.DeleteRemoteBranch(repo, s.Branch); err != nil {
 		e.say("%s: warning: delete remote branch: %v", t.ID, err)
 	}
@@ -576,7 +592,6 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	}
 	git.Fetch(repo)
 	s.State = state.Done
-	return nil
 }
 
 // catchUp merges the latest main into the task branch after another task
@@ -600,9 +615,8 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 
 	if s.ConflictTries >= 1 {
 		git.AbortMerge(s.Worktree)
-		return stuck("merge conflict with %s in %s; the AI already tried once", e.Proj.BaseBranch, strings.Join(files, ", "))
+		return stuck("merge conflict with %s in %s; the AI already resolved conflicts once since your approval", e.Proj.BaseBranch, strings.Join(files, ", "))
 	}
-	s.ConflictTries++
 	e.say("%s: conflicts with %s in %s; asking the AI to resolve", t.ID, e.Proj.BaseBranch, strings.Join(files, ", "))
 	sp, err := e.stepPrompt(config.StepCode, "code.md")
 	if err != nil {
@@ -629,6 +643,7 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 		git.AbortMerge(s.Worktree)
 		return stuck("finish merge: %v", err)
 	}
+	s.ConflictTries++ // counted once resolved; an interrupted try is retried
 	// AI-resolved code needs the full loop and my approval again.
 	s.State = state.Checks
 	return nil

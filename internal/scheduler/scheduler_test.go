@@ -70,11 +70,15 @@ func (f *fakeClaude) count(call string) int {
 	return n
 }
 
-// fakeHost merges by pushing the branch to main, so dependents see the code.
-type fakeHost struct{ n atomic.Int32 }
+// fakeHost merges by pushing the PR's branch to main, so dependents see the code.
+type fakeHost struct {
+	n        atomic.Int32
+	branches sync.Map // PR number → branch
+}
 
-func (h *fakeHost) CreateDraftPR(string, string, string, string, string) (int, string, bool, error) {
+func (h *fakeHost) CreateDraftPR(_, _, branch, _, _ string) (int, string, bool, error) {
 	n := int(h.n.Add(1))
+	h.branches.Store(n, branch)
 	return n, "https://example/pull/" + string(rune('0'+n)), true, nil
 }
 func (h *fakeHost) Comment(string, int, string) error { return nil }
@@ -83,8 +87,9 @@ func (h *fakeHost) HumanComments(string, int, time.Time) ([]github.Comment, erro
 	return nil, nil
 }
 func (h *fakeHost) Mergeable(string, int) (bool, string, error) { return true, "OPEN/MERGEABLE", nil }
-func (h *fakeHost) SquashMerge(dir string, _ int, _, _ string) error {
-	_, err := git.Run(dir, "push", "-q", "origin", "HEAD:main")
+func (h *fakeHost) SquashMerge(dir string, n int, _, _ string) error {
+	b, _ := h.branches.Load(n)
+	_, err := git.Run(dir, "push", "-q", "origin", b.(string)+":main")
 	return err
 }
 

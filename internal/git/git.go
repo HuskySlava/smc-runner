@@ -219,3 +219,9 @@ func FinishMerge(dir string) error {
 	_, err := Run(dir, "commit", "-q", "--no-edit")
 	return err
 }
+
+// MergeInProgress reports an unfinished merge (e.g. after a crash).
+func MergeInProgress(dir string) bool {
+	_, err := Run(dir, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+	return err == nil
+}
