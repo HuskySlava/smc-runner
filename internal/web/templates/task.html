@@ -2,7 +2,7 @@
 {{with .Data}}{{$v := .View}}{{$base := printf "/p/%s/t/%s" .Proj $v.Task.ID}}
 <div class="title-row">
   <h1>{{$v.Task.ID}} · {{$v.Task.Title}}</h1>
-  <span id="state" data-live>{{template "badge" $v}}</span>
+  <span id="state" data-live data-gate="{{gate $v}}">{{template "badge" $v}}</span>
 </div>
 <section id="facts" data-live>
   <dl class="facts">
@@ -22,10 +22,19 @@
 {{if isPlanGate $v}}
 <section class="gate">
   <h2>Approve the plan?</h2>
-  <form method="post">
+  {{with index .Versions 0}}<p class="small">v{{.N}} · {{.Lines}} lines · <span class="muted">{{trunc 300 .Why}}</span></p>{{end}}
+  <form method="post" data-track>
     <input type="hidden" name="token" value="{{$.Token}}">
+    {{if gt (len .Versions) 1}}
+    <div class="row small">
+      <label for="from">Start from</label>
+      <select id="from">{{range .Versions}}<option value="{{$base}}/plan/{{.File}}">v{{.N}} · {{.Lines}} lines</option>{{end}}</select>
+      <button type="button" data-load="from" data-into="plan">Load into the editor</button>
+      <span class="muted">then approve it, or edit and decline.</span>
+    </div>
+    {{end}}
     <label>Plan <span class="muted small">(edit it here if you like; your edits are saved either way)</span></label>
-    <textarea name="plan" rows="22" class="mono">{{.Plan}}</textarea>
+    <textarea name="plan" id="plan" rows="22" class="mono">{{.Plan}}</textarea>
     <label>Message <span class="muted small">(what to change, if you decline)</span></label>
     <textarea name="message" rows="3"></textarea>
     <div class="row">
@@ -61,9 +70,18 @@
 </section>
 {{end}}
 
-{{if and .Plan (not (isPlanGate $v))}}
-<section>
-  <details><summary>Plan (v{{$v.State.PlanVersion}})</summary><pre class="doc">{{.Plan}}</pre></details>
+{{if .Versions}}
+<section id="plans" data-live>
+  <h2>Plan versions</h2>
+  {{if eq $v.State.State "planning"}}<p class="flash">Writing v{{add $v.State.PlanVersion 1}}…{{with $v.State.Feedback}} <span class="muted">{{trunc 200 .}}</span>{{end}}</p>{{end}}
+  {{range $i, $p := .Versions}}
+  <details {{if and (eq $i 0) (not (isPlanGate $v))}}open{{end}}>
+    <summary>v{{$p.N}} · {{$p.Lines}} lines · {{trunc 140 $p.Why}}</summary>
+    {{if $p.Why}}<p class="small muted">{{$p.Why}}</p>{{end}}
+    <pre class="doc">{{$p.Text}}</pre>
+    <p class="small"><a href="{{$base}}/plan/{{$p.File}}" target="_blank">raw</a></p>
+  </details>
+  {{end}}
 </section>
 {{end}}
 
@@ -81,9 +99,6 @@
   {{else}}<p class="muted">No AI steps yet.</p>{{end}}
   {{if .Logs}}
   <p class="small">Logs: {{range .Logs}}<a href="{{$base}}/log/{{.}}">{{.}}</a> {{end}}</p>
-  {{end}}
-  {{if .Versions}}
-  <p class="small">Plan versions: {{range .Versions}}<a href="{{$base}}/plan/{{.}}" target="_blank">{{.}}</a> {{end}}</p>
   {{end}}
 </section>
 

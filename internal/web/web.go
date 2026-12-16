@@ -240,7 +240,7 @@ type taskData struct {
 	Proj     string
 	View     scheduler.TaskView
 	Plan     string
-	Versions []string
+	Versions []planVersion // newest first
 	Runs     []state.Run
 	Logs     []string
 	Events   []state.Event
@@ -271,11 +271,7 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) {
 	if b, err := os.ReadFile(pipeline.PlanPath(p.Dir(), id)); err == nil {
 		d.Plan = string(b)
 	}
-	vs, _ := filepath.Glob(filepath.Join(filepath.Dir(pipeline.PlanPath(p.Dir(), id)), "plan-v*.md"))
-	sort.Slice(vs, func(i, j int) bool { return planNum(vs[i]) < planNum(vs[j]) })
-	for _, f := range vs {
-		d.Versions = append(d.Versions, filepath.Base(f))
-	}
+	d.Versions = planVersions(filepath.Dir(pipeline.PlanPath(p.Dir(), id)))
 	d.Runs, _ = p.Store.Runs(id)
 	for _, r := range d.Runs {
 		d.Cost += r.CostUSD
@@ -288,6 +284,33 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) {
 	d.Events, _ = p.Store.Events(id, 30)
 	s.render(w, r, "task.html", page{Title: id + " · " + p.Name,
 		Crumbs: []crumb{{p.Name, "/p/" + p.Name}, {id, ""}}, Data: d})
+}
+
+type planVersion struct {
+	N     int
+	File  string
+	Why   string
+	Text  string
+	Lines int
+}
+
+func planVersions(dir string) []planVersion {
+	fs, _ := filepath.Glob(filepath.Join(dir, "plan-v*.md"))
+	var vs []planVersion
+	for _, f := range fs {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		v := planVersion{N: planNum(f), File: filepath.Base(f), Text: string(b)}
+		v.Lines = strings.Count(strings.TrimRight(v.Text, "\n"), "\n") + 1
+		if w, err := os.ReadFile(strings.TrimSuffix(f, ".md") + ".why.txt"); err == nil {
+			v.Why = strings.TrimSpace(string(w))
+		}
+		vs = append(vs, v)
+	}
+	sort.Slice(vs, func(i, j int) bool { return vs[i].N > vs[j].N })
+	return vs
 }
 
 func planNum(path string) int {

@@ -27,6 +27,24 @@ var labels = map[string]string{
 }
 
 var funcs = template.FuncMap{
+	"gate": func(v scheduler.TaskView) string {
+		switch {
+		case isPlanGate(v):
+			return "plan"
+		case isCodeGate(v):
+			return "code"
+		case isStuck(v):
+			return "stuck"
+		}
+		return ""
+	},
+	"trunc": func(n int, s string) string {
+		s = strings.Join(strings.Fields(s), " ")
+		if r := []rune(s); len(r) > n {
+			return string(r[:n]) + "…"
+		}
+		return s
+	},
 	"label": func(v scheduler.TaskView) string {
 		if v.Problem != "" {
 			return "can't schedule"
@@ -61,9 +79,9 @@ var funcs = template.FuncMap{
 		}
 		return "idle"
 	},
-	"isPlanGate": func(v scheduler.TaskView) bool { return v.State.State == state.PlanApproval && !v.Decision },
-	"isCodeGate": func(v scheduler.TaskView) bool { return v.State.State == state.CodeApproval && !v.Decision },
-	"isStuck":    func(v scheduler.TaskView) bool { return v.State.State == state.NeedsMe },
+	"isPlanGate": isPlanGate,
+	"isCodeGate": isCodeGate,
+	"isStuck":    isStuck,
 	"canCancel": func(v scheduler.TaskView) bool {
 		return v.State.State != state.Done && v.State.State != state.Cancelled
 	},
@@ -107,3 +125,7 @@ var funcs = template.FuncMap{
 	"add":   func(a, b int) int { return a + b },
 	"steps": func(s string) string { return strings.ReplaceAll(s, "_", " ") },
 }
+
+func isPlanGate(v scheduler.TaskView) bool { return v.State.State == state.PlanApproval && !v.Decision }
+func isCodeGate(v scheduler.TaskView) bool { return v.State.State == state.CodeApproval && !v.Decision }
+func isStuck(v scheduler.TaskView) bool    { return v.State.State == state.NeedsMe }

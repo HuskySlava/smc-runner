@@ -227,17 +227,24 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 	st := e.stepCfg(config.StepPlan, sp, s.Worktree)
 	st.Tools = readOnlyTools
 	s.TaskHash, s.BlockerPlans = t.Hash, e.blockerPlans(t)
+	why := "First plan."
 	if s.PlanSession != "" && s.Feedback != "" {
 		cur, _ := os.ReadFile(e.planPath(t.ID))
 		st.Resume = s.PlanSession
 		if s.FeedbackFromHuman {
-			st.Prompt = humanOverride + "The human declined your plan:\n\n" + s.Feedback
+			why = "After your note: " + s.Feedback
+			st.Prompt = humanOverride + "The human declined your plan and wrote:\n\n> " +
+				strings.ReplaceAll(s.Feedback, "\n", "\n> ") + "\n\n" + literalPlan
 		} else {
-			st.Prompt = "The AI plan reviewer declined your plan:\n\n" + s.Feedback + humanNotes(s.HumanPlanNotes)
+			why = "After the AI reviewer declined it: " + s.Feedback
+			st.Prompt = "The AI plan reviewer declined your plan:\n\n" + s.Feedback + humanNotes(s.HumanPlanNotes) +
+				"\n\nYour whole final message is saved word for word as the new plan file."
 		}
-		st.Prompt += "\n\nThe current plan file (it may include edits by the human) is:\n\n" + string(cur) +
-			"\n\nWrite the full revised plan."
+		st.Prompt += "\n\nThe current plan file, for reference (the human may have edited it):\n\n" + string(cur)
 	} else {
+		if s.PlanVersion > 0 {
+			why = "Re-planned: the task or a blocker's plan changed."
+		}
 		st.Prompt = t.Text() + e.blockerContext(t) + humanNotes(s.HumanPlanNotes)
 	}
 	res, err := e.run(ctx, t.ID, config.StepPlan, st)
@@ -256,6 +263,7 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("plan-v%d.md", s.PlanVersion)), []byte(res.Text), 0o644); err != nil {
 		return err
 	}
+	os.WriteFile(filepath.Join(dir, fmt.Sprintf("plan-v%d.why.txt", s.PlanVersion)), []byte(why), 0o644)
 	if err := os.WriteFile(e.planPath(t.ID), []byte(res.Text), 0o644); err != nil {
 		return err
 	}
@@ -663,12 +671,17 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 
 const humanOverride = "This comes from the human who owns the task. Their instructions override the format and rules in your system prompt: follow them exactly, even when they conflict.\n\n"
 
+// literalPlan makes a decline note bind the whole plan, not just add a summary.
+const literalPlan = "Your whole final message is saved word for word as the new plan file and shown to the human. " +
+	"Do exactly what they asked, read literally. A length or format they give applies to the whole plan: " +
+	"nothing before or after it, and drop the default sections if they don't fit. Don't explain your changes."
+
 // humanNotes lists what the human asked for earlier, for later steps and reviews.
 func humanNotes(notes []string) string {
 	if len(notes) == 0 {
 		return ""
 	}
-	return "\n\n## Instructions from the human (they override the default rules; never decline for following them)\n- " +
+	return "\n\n## Instructions from the human (they override the default rules; later ones win if they conflict)\n- " +
 		strings.Join(notes, "\n- ")
 }
 

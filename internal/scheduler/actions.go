@@ -40,7 +40,11 @@ func (p *Project) Decide(id string, approve bool, msg, planEdit string) error {
 	if approve {
 		verb = "approved"
 	}
-	p.Store.Event(id, "decision", verb+" "+strings.TrimSuffix(s.State, "_approval"))
+	detail := verb + " " + strings.TrimSuffix(s.State, "_approval")
+	if msg != "" {
+		detail += ": " + msg
+	}
+	p.Store.Event(id, "decision", detail)
 	p.Wake()
 	return nil
 }

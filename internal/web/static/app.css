@@ -96,3 +96,6 @@ pre.log, pre.doc { background: var(--card); border: 1px solid var(--line); borde
 .stats b { font-size: 20px; }
 .stats span { color: var(--muted); font-size: 12px; }
 details summary { cursor: pointer; color: var(--muted); }
+select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; }
+.row label { display: inline; margin: 0; }
+details { margin: 6px 0; }
