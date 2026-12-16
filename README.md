@@ -63,6 +63,8 @@ smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal ap
 
 On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports.
 
+When you decline, your note wins over the step's default rules and is read literally ("5 lines" means the whole plan is 5 lines). Every later step and AI review sees it. The task page keeps every plan version and what caused it; "Start from" loads an old version back into the editor.
+
 `project.yaml` sets the checks per repo, the commit format (`{id} - {title} - {summary}`), retry limits, the model per step, and `approvals: {plan: auto, code: auto}` to skip your gates.
 
 Stop with Ctrl-C at any time. Running it again continues where it stopped.
