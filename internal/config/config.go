@@ -1,0 +1,175 @@
+// Package config loads the global config and per-project config, with defaults.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Global is ~/.config/smc-runner/config.yaml (or $XDG_CONFIG_HOME/...).
+type Global struct {
+	Claude struct {
+		Bin string            `yaml:"bin"` // default "claude"
+		Env map[string]string `yaml:"env"` // e.g. CLAUDE_CONFIG_DIR: $HOME/.claude-personal
+	} `yaml:"claude"`
+	Limits struct {
+		MaxParallel  int     `yaml:"max_parallel"`   // default 3
+		UsagePauseAt float64 `yaml:"usage_pause_at"` // 0..1, default 0.6
+	} `yaml:"limits"`
+	Projects []string `yaml:"projects"`
+}
+
+// Step configures one AI step.
+type Step struct {
+	Model        string   `yaml:"model"`
+	Prompt       string   `yaml:"prompt"` // file in .smc/prompts/, else the built-in default
+	MaxTurns     int      `yaml:"max_turns"`
+	MaxBudgetUSD float64  `yaml:"max_budget_usd"`
+	AllowedTools []string `yaml:"allowed_tools"` // extra, on top of the step's built-in set
+}
+
+// Repo is one repo folder inside the project.
+type Repo struct {
+	Checks []string `yaml:"checks"` // shell commands run in the worktree after coding
+}
+
+// Project is <project>/.smc/project.yaml.
+type Project struct {
+	Dir          string          `yaml:"-"`
+	BaseBranch   string          `yaml:"base_branch"`   // default "main"
+	CommitFormat string          `yaml:"commit_format"` // default "{id} - {title} - {summary}"
+	Repos        map[string]Repo `yaml:"repos"`
+	Steps        map[string]Step `yaml:"steps"` // keys: see StepNames
+	Approvals    struct {
+		Plan string `yaml:"plan"` // "manual" (default) or "auto"
+		Code string `yaml:"code"`
+	} `yaml:"approvals"`
+	Retries struct {
+		PlanReview int `yaml:"plan_review"` // default 3
+		CodeFix    int `yaml:"code_fix"`    // default 3
+	} `yaml:"retries"`
+	MaxParallel int `yaml:"max_parallel"` // 0 = only the global limit
+}
+
+// Step names.
+const (
+	StepPlan          = "plan"
+	StepPlanReview    = "plan_review"
+	StepCode          = "code"
+	StepCodeReview    = "code_review"
+	StepCommitMessage = "commit_message"
+)
+
+var StepNames = []string{StepPlan, StepPlanReview, StepCode, StepCodeReview, StepCommitMessage}
+
+var stepDefaults = map[string]Step{
+	StepPlan:          {Model: "opus", MaxTurns: 40, MaxBudgetUSD: 5},
+	StepPlanReview:    {Model: "opus", MaxTurns: 30, MaxBudgetUSD: 3},
+	StepCode:          {Model: "opus", MaxTurns: 100, MaxBudgetUSD: 15},
+	StepCodeReview:    {Model: "opus", MaxTurns: 40, MaxBudgetUSD: 5},
+	StepCommitMessage: {Model: "haiku", MaxTurns: 3, MaxBudgetUSD: 0.2},
+}
+
+// GlobalPath is where the global config lives.
+func GlobalPath() string {
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		home, _ := os.UserHomeDir()
+		base = filepath.Join(home, ".config")
+	}
+	return filepath.Join(base, "smc-runner", "config.yaml")
+}
+
+// LoadGlobal reads the global config; a missing file gives defaults.
+func LoadGlobal(path string) (*Global, error) {
+	g := &Global{}
+	if err := readYAML(path, g); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if g.Claude.Bin == "" {
+		g.Claude.Bin = "claude"
+	}
+	if g.Limits.MaxParallel <= 0 {
+		g.Limits.MaxParallel = 3
+	}
+	if g.Limits.UsagePauseAt <= 0 {
+		g.Limits.UsagePauseAt = 0.6
+	}
+	return g, nil
+}
+
+// SMCDir is the project's working folder.
+func SMCDir(projectDir string) string { return filepath.Join(projectDir, ".smc") }
+
+// LoadProject reads <dir>/.smc/project.yaml and fills defaults.
+func LoadProject(dir string) (*Project, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	p := &Project{}
+	if err := readYAML(filepath.Join(SMCDir(abs), "project.yaml"), p); err != nil {
+		return nil, err
+	}
+	p.Dir = abs
+	if p.BaseBranch == "" {
+		p.BaseBranch = "main"
+	}
+	if p.CommitFormat == "" {
+		p.CommitFormat = "{id} - {title} - {summary}"
+	}
+	if p.Approvals.Plan == "" {
+		p.Approvals.Plan = "manual"
+	}
+	if p.Approvals.Code == "" {
+		p.Approvals.Code = "manual"
+	}
+	if p.Retries.PlanReview <= 0 {
+		p.Retries.PlanReview = 3
+	}
+	if p.Retries.CodeFix <= 0 {
+		p.Retries.CodeFix = 3
+	}
+	if p.Steps == nil {
+		p.Steps = map[string]Step{}
+	}
+	for name, d := range stepDefaults {
+		s := p.Steps[name]
+		if s.Model == "" {
+			s.Model = d.Model
+		}
+		if s.MaxTurns == 0 {
+			s.MaxTurns = d.MaxTurns
+		}
+		if s.MaxBudgetUSD == 0 {
+			s.MaxBudgetUSD = d.MaxBudgetUSD
+		}
+		p.Steps[name] = s
+	}
+	for name := range p.Steps {
+		if _, ok := stepDefaults[name]; !ok {
+			return nil, fmt.Errorf("project.yaml: unknown step %q", name)
+		}
+	}
+	for _, v := range []string{p.Approvals.Plan, p.Approvals.Code} {
+		if v != "manual" && v != "auto" {
+			return nil, fmt.Errorf("project.yaml: approvals must be manual or auto, got %q", v)
+		}
+	}
+	return p, nil
+}
+
+func readYAML(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := yaml.Unmarshal(b, v); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}

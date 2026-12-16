@@ -1,0 +1,51 @@
+package task
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParse(t *testing.T) {
+	src := "---\nid: SA-1\ntitle: CLI\nrepo: sample\ndepends_on: [SA-0]\n---\nAdd a flag.\n\nMore text.\n"
+	tk, err := Parse("SA-1.md", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk.ID != "SA-1" || tk.Title != "CLI" || tk.Repo != "sample" || len(tk.DependsOn) != 1 || tk.Body != "Add a flag.\n\nMore text." {
+		t.Fatalf("bad task: %+v", tk)
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	cases := map[string]string{
+		"no header":  "just text",
+		"open":       "---\nid: X\n",
+		"no id":      "---\ntitle: T\nrepo: r\n---\nbody",
+		"no repo":    "---\nid: X\ntitle: T\n---\nbody",
+		"empty body": "---\nid: X\ntitle: T\nrepo: r\n---\n\n",
+	}
+	for name, src := range cases {
+		if _, err := Parse("x.md", []byte(src)); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+}
+
+func TestLoadDirDuplicate(t *testing.T) {
+	dir := t.TempDir()
+	f := "---\nid: X\ntitle: T\nrepo: r\n---\nbody\n"
+	os.WriteFile(filepath.Join(dir, "a.md"), []byte(f), 0o644)
+	os.WriteFile(filepath.Join(dir, "b.md"), []byte(f), 0o644)
+	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("want duplicate error, got %v", err)
+	}
+}
+
+func TestLoadSample(t *testing.T) {
+	ts, err := LoadDir("../../testdata/tasks")
+	if err != nil || len(ts) != 1 || ts[0].ID != "SA-1" {
+		t.Fatalf("got %v %v", ts, err)
+	}
+}
