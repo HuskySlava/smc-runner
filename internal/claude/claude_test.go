@@ -1,0 +1,141 @@
+package claude
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const okStream = `{"type":"system","subtype":"init","session_id":"s-1","model":"claude-haiku-5-5"}
+{"type":"assistant","message":{"content":[]},"session_id":"s-1"}
+not json at all
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded","session_id":"s-1"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797459600,"rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.08,"resetsAt":1797459600,"status":"allowed"}}},"session_id":"s-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"{\"verdict\":\"decline\"}","structured_output":{"verdict":"decline","comments":["too vague"]},"session_id":"s-1","total_cost_usd":0.0041,"num_turns":2,"duration_ms":1551,"terminal_reason":"completed","usage":{"input_tokens":2,"output_tokens":189,"cache_creation_input_tokens":20354,"cache_read_input_tokens":0},"permission_denials":[]}
+`
+
+func TestArgs(t *testing.T) {
+	s := Step{
+		Prompt:           "do it",
+		Model:            "haiku",
+		Tools:            []string{"Read", "Grep"},
+		SystemPromptFile: "p.md",
+		MaxTurns:         5,
+		MaxBudgetUSD:     0.5,
+		JSONSchema:       `{"type":"object"}`,
+		Resume:           "s-1",
+	}
+	got := strings.Join(s.Args(), " ")
+	want := `-p --output-format stream-json --verbose --permission-mode dontAsk --model haiku --tools Read,Grep --append-system-prompt-file p.md --max-turns 5 --max-budget-usd 0.5 --json-schema {"type":"object"} --resume s-1 --strict-mcp-config -- do it`
+	if got != want {
+		t.Fatalf("args\n got: %s\nwant: %s", got, want)
+	}
+
+	none := Step{Prompt: "x", Tools: []string{}, KeepMCP: true}.Args()
+	if i := slices.Index(none, "--tools"); i < 0 || none[i+1] != "" {
+		t.Fatalf("empty Tools should pass --tools \"\": %v", none)
+	}
+	if slices.Contains(none, "--strict-mcp-config") {
+		t.Fatalf("KeepMCP should drop --strict-mcp-config")
+	}
+}
+
+func TestApply(t *testing.T) {
+	r := &Result{}
+	for _, l := range strings.Split(okStream, "\n") {
+		r.apply([]byte(l))
+	}
+	if !r.GotResult || r.SessionID != "s-1" || r.Subtype != "success" || r.NumTurns != 2 {
+		t.Fatalf("bad result: %+v", r)
+	}
+	if r.Usage.OutputTokens != 189 || r.CostUSD != 0.0041 {
+		t.Fatalf("bad usage/cost: %+v %v", r.Usage, r.CostUSD)
+	}
+	if len(r.Retries) != 1 || r.Retries[0].Error != "overloaded" {
+		t.Fatalf("bad retries: %+v", r.Retries)
+	}
+	if w := r.RateLimit.Windows["five_hour"]; w.Utilization != 0.08 {
+		t.Fatalf("bad rate limit: %+v", r.RateLimit)
+	}
+	var v struct {
+		Verdict  string   `json:"verdict"`
+		Comments []string `json:"comments"`
+	}
+	if err := r.Decode(&v); err != nil || v.Verdict != "decline" || len(v.Comments) != 1 {
+		t.Fatalf("decode: %v %+v", err, v)
+	}
+	if hit, _ := r.LimitHit(); hit {
+		t.Fatalf("limit should not be hit")
+	}
+}
+
+func TestLimitHit(t *testing.T) {
+	r := &Result{}
+	r.apply([]byte(`{"type":"system","subtype":"api_retry","attempt":1,"error":"rate_limit","error_status":429,"usage_limit":{"resets_at":1797459600,"rate_limit_type":"five_hour"}}`))
+	if hit, at := r.LimitHit(); !hit || at.Unix() != 1797459600 {
+		t.Fatalf("want hit at reset, got %v %v", hit, at)
+	}
+
+	r = &Result{IsError: true, Text: "You've hit your session limit · resets 3:45pm"}
+	if hit, _ := r.LimitHit(); !hit {
+		t.Fatalf("want hit from result text")
+	}
+}
+
+// fakeClaude writes a script that prints the given stream and exits.
+func fakeClaude(t *testing.T, stream string, exit int) string {
+	t.Helper()
+	dir := t.TempDir()
+	data := filepath.Join(dir, "stream.jsonl")
+	if err := os.WriteFile(data, []byte(stream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "claude")
+	script := "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR|${ANTHROPIC_API_KEY:-unset}\" >&2\ncat " + data + "\nexit " + string(rune('0'+exit)) + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestRun(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+	log := filepath.Join(t.TempDir(), "step.jsonl")
+	r := Runner{Bin: fakeClaude(t, okStream, 0), Env: map[string]string{"CLAUDE_CONFIG_DIR": "/cfg"}}
+
+	res, err := r.Run(context.Background(), Step{Prompt: "x", LogPath: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "s-1" || res.ExitCode != 0 {
+		t.Fatalf("bad result: %+v", res)
+	}
+	if got := strings.TrimSpace(res.Stderr); got != "/cfg|unset" {
+		t.Fatalf("env not passed/stripped correctly: %q", got)
+	}
+	b, _ := os.ReadFile(log)
+	if string(b) != okStream {
+		t.Fatalf("log should hold the full stream")
+	}
+}
+
+func TestRunNoResult(t *testing.T) {
+	r := Runner{Bin: fakeClaude(t, `{"type":"system","subtype":"init","session_id":"s-2"}`+"\n", 1)}
+	res, err := r.Run(context.Background(), Step{Prompt: "x"})
+	if err == nil || res.ExitCode != 1 {
+		t.Fatalf("want error and exit 1, got %v %+v", err, res)
+	}
+}
+
+func TestRunStopsOnOverage(t *testing.T) {
+	stream := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true},"session_id":"s-3"}` + "\n" +
+		`{"type":"result","subtype":"success","result":"spent credits","session_id":"s-3"}` + "\n"
+	r := Runner{Bin: fakeClaude(t, stream, 0)}
+	res, err := r.Run(context.Background(), Step{Prompt: "x"})
+	if err == nil || !res.KilledForOverage {
+		t.Fatalf("want overage stop, got %v %+v", err, res)
+	}
+}
