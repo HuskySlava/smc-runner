@@ -8,7 +8,7 @@ Tasks that don't block each other run in parallel. A task's plan is written once
 ## Setup
 
 ```sh
-go build -o ~/bin/smc ./cmd/smc   # Go 1.25+
+make build                        # → bin/smc (Go 1.25+)
 brew install gh && gh auth login  # PRs go through gh
 ```
 
