@@ -1,0 +1,68 @@
+package github
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPRNumber(t *testing.T) {
+	n, err := prNumber("https://github.com/me/repo/pull/42")
+	if err != nil || n != 42 {
+		t.Fatalf("got %d %v", n, err)
+	}
+	if _, err := prNumber("nope"); err == nil {
+		t.Fatal("want error")
+	}
+}
+
+func TestFilterHuman(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	out := "" +
+		`{"body":"old","created_at":"2025-12-31T00:00:00Z"}` + "\n" +
+		`{"body":"AI review\n\n` + Marker + `","created_at":"2026-01-02T00:00:00Z"}` + "\n" +
+		`{"body":"rename this","path":"main.go","line":7,"created_at":"2026-01-02T00:00:00Z"}` + "\n" +
+		`{"body":"add a test","created_at":"2026-01-03T00:00:00Z"}` + "\n"
+	cs, err := parseComments(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := Format(filterHuman(cs, since))
+	want := "- main.go:7: rename this\n- add a test\n"
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+// A fake gh that records its args and stdin, and prints a canned reply.
+func fakeGH(t *testing.T, reply string) (GH, string) {
+	t.Helper()
+	dir := t.TempDir()
+	rec := filepath.Join(dir, "rec")
+	script := "#!/bin/sh\necho \"$@\" > " + rec + "\ncat >> " + rec + "\necho '" + reply + "'\n"
+	bin := filepath.Join(dir, "gh")
+	os.WriteFile(bin, []byte(script), 0o755)
+	return GH{Bin: bin}, rec
+}
+
+func TestCreateDraftPRAndComment(t *testing.T) {
+	g, rec := fakeGH(t, "https://github.com/me/repo/pull/9")
+	n, url, err := g.CreateDraftPR(t.TempDir(), "main", "smc/SA-1", "SA-1 - CLI", "the plan")
+	if err != nil || n != 9 || !strings.HasSuffix(url, "/pull/9") {
+		t.Fatalf("got %d %q %v", n, url, err)
+	}
+	b, _ := os.ReadFile(rec)
+	if !strings.Contains(string(b), "pr create --draft --base main --head smc/SA-1") || !strings.Contains(string(b), "the plan") {
+		t.Fatalf("bad call: %s", b)
+	}
+
+	if err := g.Comment(t.TempDir(), 9, "looks good"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(rec)
+	if !strings.Contains(string(b), Marker) {
+		t.Fatalf("comment must carry the marker: %s", b)
+	}
+}
