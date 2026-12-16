@@ -1,0 +1,212 @@
+// Package state keeps each project's task state in <project>/.smc/state.db.
+package state
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Task states.
+const (
+	New          = "new"
+	Planning     = "planning"      // write or fix the plan
+	PlanReview   = "plan_review"   // AI reviews the plan
+	PlanApproval = "plan_approval" // waits for me
+	Coding       = "coding"        // write or fix the code
+	Checks       = "checks"        // tests and lint
+	CodeReview   = "code_review"   // AI reviews the PR
+	CodeApproval = "code_approval" // waits for me
+	Merging      = "merging"
+	Done         = "done"
+	NeedsMe      = "needs_me" // stuck; Reason says why
+	Cancelled    = "cancelled"
+)
+
+// Task is the runtime state of one task. Stored as JSON, so fields can be
+// added without migrations.
+type Task struct {
+	ID    string `json:"id"`
+	State string `json:"state"`
+
+	Reason    string `json:"reason,omitempty"`     // why it needs me
+	StuckFrom string `json:"stuck_from,omitempty"` // state to go back to on retry
+
+	Branch   string `json:"branch,omitempty"`
+	Worktree string `json:"worktree,omitempty"`
+
+	PlanSession string `json:"plan_session,omitempty"`
+	PlanVersion int    `json:"plan_version,omitempty"`
+	PlanRounds  int    `json:"plan_rounds,omitempty"` // AI plan review declines in a row
+
+	CodeSession string `json:"code_session,omitempty"`
+	CodeRounds  int    `json:"code_rounds,omitempty"` // check failures + AI code review declines in a row
+
+	Feedback string `json:"feedback,omitempty"` // input for the next fix
+
+	PRNumber int       `json:"pr_number,omitempty"`
+	PRURL    string    `json:"pr_url,omitempty"`
+	ReadyAt  time.Time `json:"ready_at,omitzero"` // PR marked ready; my comments after this are feedback
+}
+
+// Run is one AI step run, for logs and reports.
+type Run struct {
+	TaskID       string
+	Step         string
+	SessionID    string
+	Subtype      string
+	IsError      bool
+	CostUSD      float64
+	Turns        int
+	InputTokens  int
+	OutputTokens int
+	DurationMS   int64
+	LogPath      string
+	StartedAt    time.Time
+}
+
+// Decision is my answer at a gate.
+type Decision struct {
+	TaskID  string
+	Gate    string // PlanApproval or CodeApproval
+	Approve bool
+	Message string
+}
+
+type Store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (
+	id INTEGER PRIMARY KEY, task_id TEXT, step TEXT, session_id TEXT, subtype TEXT, is_error INTEGER,
+	cost_usd REAL, turns INTEGER, input_tokens INTEGER, output_tokens INTEGER, duration_ms INTEGER,
+	log_path TEXT, started_at TEXT);
+CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id TEXT, at TEXT, kind TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS decisions (task_id TEXT, gate TEXT, approve INTEGER, message TEXT, at TEXT,
+	PRIMARY KEY (task_id, gate));
+`
+
+// Open opens (and creates) the store. Safe to use from two processes at once
+// (the runner and an approve command).
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init %s: %w", path, err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// Get returns the task state, or a fresh New task if it was never seen.
+func (s *Store) Get(id string) (*Task, error) {
+	var data string
+	err := s.db.QueryRow(`SELECT data FROM tasks WHERE id = ?`, id).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &Task{ID: id, State: New}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t := &Task{}
+	return t, json.Unmarshal([]byte(data), t)
+}
+
+// Put saves the task state.
+func (s *Store) Put(t *Task) error {
+	b, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO tasks (id, data, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+		t.ID, string(b), now())
+	return err
+}
+
+// List returns all known task states.
+func (s *Store) List() ([]*Task, error) {
+	rows, err := s.db.Query(`SELECT data FROM tasks ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Task
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		t := &Task{}
+		if err := json.Unmarshal([]byte(data), t); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddRun(r Run) error {
+	_, err := s.db.Exec(`INSERT INTO runs (task_id, step, session_id, subtype, is_error, cost_usd, turns,
+		input_tokens, output_tokens, duration_ms, log_path, started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.TaskID, r.Step, r.SessionID, r.Subtype, r.IsError, r.CostUSD, r.Turns,
+		r.InputTokens, r.OutputTokens, r.DurationMS, r.LogPath, r.StartedAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+// Runs returns a task's runs, oldest first.
+func (s *Store) Runs(taskID string) ([]Run, error) {
+	rows, err := s.db.Query(`SELECT task_id, step, session_id, subtype, is_error, cost_usd, turns,
+		input_tokens, output_tokens, duration_ms, log_path, started_at FROM runs WHERE task_id = ? ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		var r Run
+		var started string
+		if err := rows.Scan(&r.TaskID, &r.Step, &r.SessionID, &r.Subtype, &r.IsError, &r.CostUSD, &r.Turns,
+			&r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.LogPath, &started); err != nil {
+			return nil, err
+		}
+		r.StartedAt, _ = time.Parse(time.RFC3339, started)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// Event records something that happened to a task.
+func (s *Store) Event(taskID, kind, detail string) error {
+	_, err := s.db.Exec(`INSERT INTO events (task_id, at, kind, detail) VALUES (?,?,?,?)`, taskID, now(), kind, detail)
+	return err
+}
+
+// Decide records my decision at a gate, replacing an earlier one.
+func (s *Store) Decide(d Decision) error {
+	_, err := s.db.Exec(`INSERT INTO decisions (task_id, gate, approve, message, at) VALUES (?,?,?,?,?)
+		ON CONFLICT(task_id, gate) DO UPDATE SET approve = excluded.approve, message = excluded.message, at = excluded.at`,
+		d.TaskID, d.Gate, d.Approve, d.Message, now())
+	return err
+}
+
+// TakeDecision returns and deletes my decision at a gate, if there is one.
+func (s *Store) TakeDecision(taskID, gate string) (*Decision, error) {
+	d := &Decision{TaskID: taskID, Gate: gate}
+	err := s.db.QueryRow(`DELETE FROM decisions WHERE task_id = ? AND gate = ? RETURNING approve, message`,
+		taskID, gate).Scan(&d.Approve, &d.Message)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return d, err
+}
+
+func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
