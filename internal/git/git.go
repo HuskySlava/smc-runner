@@ -102,3 +102,71 @@ func AheadOf(dir, base string) (int, error) {
 	_, err = fmt.Sscan(out, &n)
 	return n, err
 }
+
+// IsAncestor reports whether origin/base is already in HEAD.
+func IsAncestor(dir, base string) (bool, error) {
+	_, err := Run(dir, "merge-base", "--is-ancestor", "origin/"+base, "HEAD")
+	if err == nil {
+		return true, nil
+	}
+	if strings.Contains(err.Error(), "exit status 1") {
+		return false, nil
+	}
+	return false, err
+}
+
+// MergeBase merges origin/base into HEAD. On conflict it leaves the merge in
+// progress and returns the conflicted files.
+func MergeBase(dir, base string) (conflicts []string, err error) {
+	_, err = Run(dir, "merge", "--no-edit", "-q", "origin/"+base)
+	if err == nil {
+		return nil, nil
+	}
+	files, ferr := ConflictedFiles(dir)
+	if ferr != nil || len(files) == 0 {
+		return nil, err
+	}
+	return files, nil
+}
+
+// ConflictedFiles lists unmerged paths.
+func ConflictedFiles(dir string) ([]string, error) {
+	out, err := Run(dir, "diff", "--name-only", "--diff-filter=U")
+	if err != nil || out == "" {
+		return nil, err
+	}
+	return strings.Split(out, "\n"), nil
+}
+
+// HasConflictMarkers reports files that still contain conflict markers.
+func HasConflictMarkers(dir string, files []string) []string {
+	var bad []string
+	for _, f := range files {
+		b, err := os.ReadFile(dir + "/" + f)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "<<<<<<< ") || strings.HasPrefix(line, ">>>>>>> ") || line == "=======" {
+				bad = append(bad, f)
+				break
+			}
+		}
+	}
+	return bad
+}
+
+// AbortMerge abandons an in-progress merge.
+func AbortMerge(dir string) error {
+	_, err := Run(dir, "merge", "--abort")
+	return err
+}
+
+// FinishMerge stages everything and concludes the in-progress merge.
+func FinishMerge(dir string) error {
+	if _, err := Run(dir, "add", "-A"); err != nil {
+		return err
+	}
+	_, err := Run(dir, "commit", "-q", "--no-edit")
+	return err
+}

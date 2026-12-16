@@ -262,7 +262,7 @@ func TestHumanCodeDeclineUsesPRComments(t *testing.T) {
 
 func TestUsagePause(t *testing.T) {
 	v := newEnv(t, nil)
-	v.e.UsagePauseAt = 0.6
+	v.e.Usage = &Usage{PauseAt: 0.6}
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	v.e.Now = func() time.Time { return now }
 	var slept []time.Duration
@@ -284,5 +284,145 @@ func TestCommitSubject(t *testing.T) {
 	tk := &task.Task{ID: "CT-1738", Title: "Security"}
 	if got := CommitSubject("{id} - {title} - {summary}", tk, " Added rate limit. "); got != "CT-1738 - Security - Added rate limit" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDependencies(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+	blocker := &task.Task{ID: "SA-0", Title: "Base", Repo: "app", Body: "Do the base."}
+	v.t.DependsOn = []string{"SA-0"}
+	tasks := map[string]*task.Task{"SA-0": blocker, "SA-1": v.t}
+	v.e.Lookup = func(id string) *task.Task { return tasks[id] }
+
+	// The blocker's plan isn't approved yet: SA-1 must not even start.
+	v.advance(t, state.New)
+	if len(v.fc.calls) != 0 {
+		t.Fatalf("nothing should run yet")
+	}
+
+	// Blocker's plan approved (it waits on nothing): SA-1 plans, with the blocker plan as context.
+	b, _ := v.e.Store.Get("SA-0")
+	b.State, b.PlanVersion = state.PlanApproved, 1
+	v.e.Store.Put(b)
+	os.MkdirAll(v.e.taskDir("plans", "SA-0"), 0o755)
+	os.WriteFile(v.e.planPath("SA-0"), []byte("BLOCKER PLAN"), 0o644)
+	s := v.advance(t, state.PlanApproved)
+	if !strings.Contains(v.fc.calls[0].Prompt, "BLOCKER PLAN") || s.BlockerPlans["SA-0"] != 1 {
+		t.Fatalf("plan prompt should carry the blocker plan; snapshot %v", s.BlockerPlans)
+	}
+	if v.fc.count["code"] != 0 {
+		t.Fatalf("must not code before the blocker merges")
+	}
+
+	// Blocker merged: SA-1 codes and finishes.
+	b.State = state.Done
+	v.e.Store.Put(b)
+	v.advance(t, state.Done)
+}
+
+func TestUnknownDependency(t *testing.T) {
+	v := newEnv(t, nil)
+	v.t.DependsOn = []string{"NOPE"}
+	v.e.Lookup = func(id string) *task.Task { return nil }
+	s := v.advance(t, state.NeedsMe)
+	if !strings.Contains(s.Reason, "unknown task NOPE") {
+		t.Fatalf("reason: %s", s.Reason)
+	}
+}
+
+// pushToMain commits a change to the origin main from a separate clone.
+func pushToMain(t *testing.T, v *env, file, content string) {
+	t.Helper()
+	repo := v.e.repoDir(v.t)
+	other := filepath.Join(t.TempDir(), "other")
+	origin, _ := git.Run(repo, "remote", "get-url", "origin")
+	for _, args := range [][]string{{"clone", "-q", origin, other}} {
+		if _, err := git.Run(t.TempDir(), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(other, file), []byte(content), 0o644)
+	for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "other task"}, {"push", "-q", "origin", "main"}} {
+		if _, err := git.Run(other, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCleanCatchUpKeepsApproval(t *testing.T) {
+	v := newEnv(t, []string{"test -f other.go"})
+	v.e.Proj.Approvals.Plan = "auto"
+	v.fc.byStep["code"] = func(st claude.Step, n int) *claude.Result {
+		os.WriteFile(filepath.Join(st.Dir, "feature.go"), []byte("package main\n"), 0o644)
+		os.WriteFile(filepath.Join(st.Dir, "other.go"), []byte("package main\n"), 0o644)
+		return &claude.Result{Text: "done"}
+	}
+	v.advance(t, state.CodeApproval)
+	pushToMain(t, v, "unrelated.txt", "x\n")
+	v.decide(state.CodeApproval, true, "")
+	v.advance(t, state.Done)
+	if v.fc.count["code_review"] != 1 || v.fc.count["resolve"] != 0 {
+		t.Fatalf("clean catch-up must not re-review or resolve: %v", v.fc.count)
+	}
+}
+
+func TestConflictResolvedNeedsApprovalAgain(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan = "auto"
+	v.advance(t, state.CodeApproval)
+	pushToMain(t, v, "feature.go", "package main\n// theirs\n")
+	v.fc.byStep["resolve"] = func(st claude.Step, n int) *claude.Result {
+		if st.Resume != "code-session" {
+			t.Errorf("resolve should resume the code session")
+		}
+		os.WriteFile(filepath.Join(st.Dir, "feature.go"), []byte("package main\n// both\n"), 0o644)
+		return &claude.Result{Text: "resolved"}
+	}
+	v.decide(state.CodeApproval, true, "")
+	s := v.advance(t, state.CodeApproval) // back to me after AI resolution
+	if v.fc.count["resolve"] != 1 || v.fc.count["code_review"] != 2 || s.ConflictTries != 1 {
+		t.Fatalf("counts %v tries %d", v.fc.count, s.ConflictTries)
+	}
+	v.decide(state.CodeApproval, true, "")
+	v.advance(t, state.Done)
+}
+
+func TestConflictLeftOverGoesToMe(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+	v.e.Proj.Repos["app"] = config.Repo{}
+	// Someone conflicts before the merge: push to main during the review.
+	pushed := false
+	v.fc.byStep["code_review"] = func(claude.Step, int) *claude.Result {
+		if !pushed {
+			pushed = true
+			pushToMain(t, v, "feature.go", "package main\n// theirs\n")
+		}
+		return approve()
+	}
+	v.fc.byStep["resolve"] = func(claude.Step, int) *claude.Result { return &claude.Result{Text: "gave up"} }
+	s := v.advance(t, state.NeedsMe)
+	if !strings.Contains(s.Reason, "conflict markers left") {
+		t.Fatalf("reason: %s", s.Reason)
+	}
+	if out, _ := git.Run(s.Worktree, "status", "--porcelain"); strings.Contains(out, "UU") {
+		t.Fatalf("merge should be aborted, status: %s", out)
+	}
+}
+
+func TestSlotsLimitConcurrency(t *testing.T) {
+	l := NewLimiter(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := l.acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := l.acquire(ctx); err == nil {
+		t.Fatal("second acquire should block until cancelled")
+	}
+	l.release()
+	if l.InUse() != 0 {
+		t.Fatal("slot should be free")
 	}
 }

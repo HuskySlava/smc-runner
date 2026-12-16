@@ -3,6 +3,9 @@ package task
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,11 +22,13 @@ type Task struct {
 	DependsOn []string `yaml:"depends_on"`
 	Body      string   `yaml:"-"`
 	Path      string   `yaml:"-"`
+	Hash      string   `yaml:"-"` // of the file; a change makes an unstarted plan stale
 }
 
 // Parse reads one task file.
 func Parse(path string, data []byte) (*Task, error) {
 	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	sum := sha256.Sum256(data)
 	rest, ok := bytes.CutPrefix(data, []byte("---\n"))
 	if !ok {
 		return nil, fmt.Errorf("%s: missing --- header", path)
@@ -32,7 +37,7 @@ func Parse(path string, data []byte) (*Task, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s: header not closed with ---", path)
 	}
-	t := &Task{Path: path}
+	t := &Task{Path: path, Hash: hex.EncodeToString(sum[:8])}
 	if err := yaml.Unmarshal(head, t); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -50,7 +55,9 @@ func Parse(path string, data []byte) (*Task, error) {
 	return t, nil
 }
 
-// LoadDir reads every *.md in dir, sorted by id. Ids must be unique.
+// LoadDir reads every *.md in dir, sorted by id. A broken or duplicate file
+// is reported in err but does not stop the others from loading, since files
+// get edited while the tool runs.
 func LoadDir(dir string) ([]*Task, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.md"))
 	if err != nil {
@@ -58,23 +65,27 @@ func LoadDir(dir string) ([]*Task, error) {
 	}
 	seen := map[string]string{}
 	var out []*Task
+	var errs []error
 	for _, p := range paths {
 		b, err := os.ReadFile(p)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		t, err := Parse(p, b)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		if prev, dup := seen[t.ID]; dup {
-			return nil, fmt.Errorf("duplicate task id %s in %s and %s", t.ID, prev, p)
+			errs = append(errs, fmt.Errorf("duplicate task id %s in %s and %s (second one ignored)", t.ID, prev, p))
+			continue
 		}
 		seen[t.ID] = p
 		out = append(out, t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // Text is the task as given to the AI.

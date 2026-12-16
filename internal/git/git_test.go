@@ -77,3 +77,41 @@ func TestWorktreeLifecycle(t *testing.T) {
 		t.Fatalf("branch should be gone")
 	}
 }
+
+func TestMergeConflict(t *testing.T) {
+	repo := setup(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	Fetch(repo)
+	if err := AddWorktree(repo, wt, "smc/X", "main"); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(wt, "a.txt"), []byte("mine\n"), 0o644)
+	CommitAll(wt, "mine")
+
+	// Someone else changes the same line on main.
+	os.WriteFile(filepath.Join(repo, "a.txt"), []byte("theirs\n"), 0o644)
+	mustRun(t, repo, "commit", "-qam", "theirs")
+	mustRun(t, repo, "push", "-q", "origin", "main")
+	Fetch(wt)
+
+	if ok, err := IsAncestor(wt, "main"); err != nil || ok {
+		t.Fatalf("main should not be in the branch: %v %v", ok, err)
+	}
+	files, err := MergeBase(wt, "main")
+	if err != nil || len(files) != 1 || files[0] != "a.txt" {
+		t.Fatalf("want conflict on a.txt, got %v %v", files, err)
+	}
+	if bad := HasConflictMarkers(wt, files); len(bad) != 1 {
+		t.Fatalf("markers: %v", bad)
+	}
+	os.WriteFile(filepath.Join(wt, "a.txt"), []byte("mine and theirs\n"), 0o644)
+	if bad := HasConflictMarkers(wt, files); len(bad) != 0 {
+		t.Fatalf("markers should be gone: %v", bad)
+	}
+	if err := FinishMerge(wt); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := IsAncestor(wt, "main"); !ok {
+		t.Fatalf("main should now be in the branch")
+	}
+}

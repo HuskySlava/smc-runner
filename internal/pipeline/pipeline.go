@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"smc-runner/internal/claude"
@@ -28,18 +29,24 @@ type Claude interface {
 }
 
 type Engine struct {
-	Proj         *config.Project
-	Store        *state.Store
-	Claude       Claude
-	Host         github.Host
-	Out          io.Writer // progress lines
-	UsagePauseAt float64   // pause new steps at this utilization (0..1)
+	Proj   *config.Project
+	Store  *state.Store
+	Claude Claude
+	Host   github.Host
+	Out    io.Writer // progress lines
+	Usage  *Usage    // shared by all projects; nil = no pausing
+	Slots  []Limiter // AI steps wait for a slot in each (global, project)
+
+	// Lookup finds another task of the project (for blockers). nil = no
+	// dependencies (single-task mode).
+	Lookup func(id string) *task.Task
 
 	// Overridable in tests.
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error
 
-	rate *claude.RateLimitInfo // last usage seen
+	outMu      sync.Mutex
+	mergeLocks sync.Map // repo dir → *sync.Mutex: one merge at a time per repo
 }
 
 const verdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","decline"]},"summary":{"type":"string"},"comments":{"type":"array","items":{"type":"string"}}},"required":["verdict","summary","comments"]}`
@@ -111,6 +118,9 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting bool, err error) {
 	switch s.State {
 	case state.New:
+		if ok, err := e.blockers(t, (*state.Task).PlanIsApproved); err != nil || !ok {
+			return err == nil, err
+		}
 		return false, e.setup(t, s)
 	case state.Planning:
 		return false, e.plan(ctx, t, s)
@@ -118,6 +128,12 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 		return false, e.planReview(ctx, t, s)
 	case state.PlanApproval:
 		return e.planApproval(s)
+	case state.PlanApproved:
+		done := func(b *state.Task) bool { return b.State == state.Done }
+		if ok, err := e.blockers(t, done); err != nil || !ok {
+			return err == nil, err
+		}
+		return false, e.startCoding(s)
 	case state.Coding:
 		return false, e.code(ctx, t, s)
 	case state.Checks:
@@ -130,6 +146,43 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 		return false, e.merge(ctx, t, s)
 	}
 	return false, nil
+}
+
+// blockers reports whether every blocker of t passes ok. A missing blocker
+// sends t to me.
+func (e *Engine) blockers(t *task.Task, ok func(*state.Task) bool) (bool, error) {
+	if e.Lookup == nil {
+		return true, nil
+	}
+	for _, id := range t.DependsOn {
+		if e.Lookup(id) == nil {
+			return false, stuck("depends on unknown task %s", id)
+		}
+		b, err := e.Store.Get(id)
+		if err != nil {
+			return false, err
+		}
+		if !ok(b) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// startCoding brings the worktree up to date with main (the blockers are
+// merged by now) and starts coding.
+func (e *Engine) startCoding(s *state.Task) error {
+	if err := git.Fetch(s.Worktree); err != nil {
+		return stuck("fetch: %v", err)
+	}
+	if files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch); err != nil || len(files) > 0 {
+		if len(files) > 0 {
+			git.AbortMerge(s.Worktree)
+		}
+		return stuck("update worktree to %s: %v %v", e.Proj.BaseBranch, files, err)
+	}
+	s.State = state.Coding
+	return nil
 }
 
 func (e *Engine) repoDir(t *task.Task) string { return filepath.Join(e.Proj.Dir, t.Repo) }
@@ -165,8 +218,15 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 	if err != nil {
 		return err
 	}
+	if ahead, err := git.AheadOf(s.Worktree, e.Proj.BaseBranch); err == nil && ahead == 0 {
+		// Nothing of ours yet: plan against the latest main.
+		if git.Fetch(s.Worktree) == nil {
+			git.MergeBase(s.Worktree, e.Proj.BaseBranch)
+		}
+	}
 	st := e.stepCfg(config.StepPlan, sp, s.Worktree)
 	st.Tools = readOnlyTools
+	s.TaskHash, s.BlockerPlans = t.Hash, e.blockerPlans(t)
 	if s.PlanSession != "" && s.Feedback != "" {
 		cur, _ := os.ReadFile(e.planPath(t.ID))
 		st.Resume = s.PlanSession
@@ -174,7 +234,7 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 			"\n\nThe current plan file (it may include edits by a human) is:\n\n" + string(cur) +
 			"\n\nWrite the full revised plan, same format."
 	} else {
-		st.Prompt = t.Text()
+		st.Prompt = t.Text() + e.blockerContext(t)
 	}
 	res, err := e.run(ctx, t.ID, config.StepPlan, st)
 	if err != nil {
@@ -200,6 +260,46 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 	return nil
 }
 
+// blockerPlans snapshots the blockers' plan versions.
+func (e *Engine) blockerPlans(t *task.Task) map[string]int {
+	if len(t.DependsOn) == 0 {
+		return nil
+	}
+	m := map[string]int{}
+	for _, id := range t.DependsOn {
+		if b, err := e.Store.Get(id); err == nil {
+			m[id] = b.PlanVersion
+		}
+	}
+	return m
+}
+
+// blockerContext gives the planner the approved plans of unmerged blockers.
+func (e *Engine) blockerContext(t *task.Task) string {
+	var b strings.Builder
+	for _, id := range t.DependsOn {
+		bs, err := e.Store.Get(id)
+		if err != nil || bs.State == state.Done {
+			continue // merged: its code is already in the worktree
+		}
+		plan, err := os.ReadFile(e.planPath(id))
+		if err != nil {
+			continue
+		}
+		title := id
+		if e.Lookup != nil {
+			if bt := e.Lookup(id); bt != nil {
+				title = id + " (" + bt.Title + ", repo " + bt.Repo + ")"
+			}
+		}
+		fmt.Fprintf(&b, "\n\n### Blocker %s\nNot merged yet. Assume this approved plan is done before your task is coded:\n\n%s", title, plan)
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return "\n\n## Tasks this one depends on" + b.String()
+}
+
 func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) error {
 	sp, err := e.stepPrompt(config.StepPlanReview, "plan-review.md")
 	if err != nil {
@@ -212,7 +312,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 	st := e.stepCfg(config.StepPlanReview, sp, s.Worktree)
 	st.Tools = readOnlyTools
 	st.JSONSchema = verdictSchema
-	st.Prompt = t.Text() + "\n\nPlan:\n\n" + string(plan)
+	st.Prompt = t.Text() + e.blockerContext(t) + "\n\nPlan:\n\n" + string(plan)
 	v, err := e.verdict(ctx, t.ID, config.StepPlanReview, st)
 	if err != nil {
 		return err
@@ -234,7 +334,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 
 func (e *Engine) planApproval(s *state.Task) (bool, error) {
 	if e.Proj.Approvals.Plan == "auto" {
-		s.State = state.Coding
+		s.State = state.PlanApproved
 		return false, nil
 	}
 	d, err := e.Store.TakeDecision(s.ID, state.PlanApproval)
@@ -242,7 +342,7 @@ func (e *Engine) planApproval(s *state.Task) (bool, error) {
 		return d == nil && err == nil, err
 	}
 	if d.Approve {
-		s.State = state.Coding
+		s.State = state.PlanApproved
 		return false, nil
 	}
 	s.Feedback = d.Message
@@ -295,7 +395,9 @@ func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 	return nil
 }
 
-func (e *Engine) checks(t *task.Task, s *state.Task) error {
+// runChecks runs the repo's checks. On a failure it sends the task back to
+// coding with the output (or to me past the cap) and returns false.
+func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
 	for _, c := range e.Proj.Repos[t.Repo].Checks {
 		out, err := e.runCheck(t.ID, s.Worktree, c)
 		if err == nil {
@@ -305,9 +407,16 @@ func (e *Engine) checks(t *task.Task, s *state.Task) error {
 		s.Feedback = fmt.Sprintf("Check failed: `%s`\n\n```\n%s\n```", c, tailLines(out, 150))
 		s.State = state.Coding
 		if s.CodeRounds >= e.Proj.Retries.CodeFix {
-			return stuck("checks failed (%s), %d fix rounds in a row", c, s.CodeRounds)
+			return false, stuck("checks failed (%s), %d fix rounds in a row", c, s.CodeRounds)
 		}
-		return nil
+		return false, nil
+	}
+	return true, nil
+}
+
+func (e *Engine) checks(t *task.Task, s *state.Task) error {
+	if ok, err := e.runChecks(t, s); !ok || err != nil {
+		return err
 	}
 	if err := git.Push(s.Worktree, s.Branch); err != nil {
 		return stuck("push: %v", err)
@@ -377,6 +486,7 @@ func (e *Engine) codeApproval(s *state.Task) (bool, error) {
 		return d == nil && err == nil, err
 	}
 	if d.Approve {
+		s.ConflictTries = 0
 		s.State = state.Merging
 		return false, nil
 	}
@@ -401,6 +511,21 @@ func (e *Engine) codeApproval(s *state.Task) (bool, error) {
 }
 
 func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
+	repo := e.repoDir(t)
+	lock, _ := e.mergeLocks.LoadOrStore(repo, &sync.Mutex{})
+	lock.(*sync.Mutex).Lock()
+	defer lock.(*sync.Mutex).Unlock()
+
+	if err := git.Fetch(s.Worktree); err != nil {
+		return stuck("fetch: %v", err)
+	}
+	upToDate, err := git.IsAncestor(s.Worktree, e.Proj.BaseBranch)
+	if err != nil {
+		return stuck("git: %v", err)
+	}
+	if !upToDate {
+		return e.catchUp(ctx, t, s)
+	}
 	sp, err := e.stepPrompt(config.StepCommitMessage, "commit-message.md")
 	if err != nil {
 		return err
@@ -443,7 +568,6 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 		return stuck("merge (%s): %v", status, err)
 	}
 	e.say("%s: merged as %q", t.ID, subject)
-	repo := e.repoDir(t)
 	if err := git.DeleteRemoteBranch(repo, s.Branch); err != nil {
 		e.say("%s: warning: delete remote branch: %v", t.ID, err)
 	}
@@ -452,6 +576,61 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	}
 	git.Fetch(repo)
 	s.State = state.Done
+	return nil
+}
+
+// catchUp merges the latest main into the task branch after another task
+// merged. Clean: push, re-run the checks, and keep my approval. Conflicts:
+// the AI resolves them once, then checks, AI review and my approval run again.
+func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error {
+	files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)
+	if err != nil {
+		return stuck("merge %s into the branch: %v", e.Proj.BaseBranch, err)
+	}
+	if len(files) == 0 {
+		e.say("%s: %s moved on; merged it in cleanly", t.ID, e.Proj.BaseBranch)
+		if err := git.Push(s.Worktree, s.Branch); err != nil {
+			return stuck("push: %v", err)
+		}
+		if ok, err := e.runChecks(t, s); !ok || err != nil {
+			return err // back to coding (or to me) with the failure
+		}
+		return nil // still Merging; the next pass merges
+	}
+
+	if s.ConflictTries >= 1 {
+		git.AbortMerge(s.Worktree)
+		return stuck("merge conflict with %s in %s; the AI already tried once", e.Proj.BaseBranch, strings.Join(files, ", "))
+	}
+	s.ConflictTries++
+	e.say("%s: conflicts with %s in %s; asking the AI to resolve", t.ID, e.Proj.BaseBranch, strings.Join(files, ", "))
+	sp, err := e.stepPrompt(config.StepCode, "code.md")
+	if err != nil {
+		git.AbortMerge(s.Worktree)
+		return err
+	}
+	st := e.stepCfg(config.StepCode, sp, s.Worktree)
+	st.Tools = []string{"Read", "Edit", "Write", "Grep", "Glob", "Bash"}
+	st.PermissionMode = "acceptEdits"
+	st.AllowedTools = append(st.AllowedTools, "Bash(git status)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)")
+	st.Resume = s.CodeSession
+	st.Prompt = fmt.Sprintf("Another task was merged into %s first. Merging %s into this branch gave conflicts in:\n- %s\n\n"+
+		"Resolve every conflict so both changes work together, and remove all conflict markers. Do not run git commands that change state (no add, commit, merge or rebase): the tool finishes the merge.",
+		e.Proj.BaseBranch, e.Proj.BaseBranch, strings.Join(files, "\n- "))
+	if _, err := e.run(ctx, t.ID, "resolve", st); err != nil {
+		git.AbortMerge(s.Worktree)
+		return err
+	}
+	if bad := git.HasConflictMarkers(s.Worktree, files); len(bad) > 0 {
+		git.AbortMerge(s.Worktree)
+		return stuck("conflict markers left in %s", strings.Join(bad, ", "))
+	}
+	if err := git.FinishMerge(s.Worktree); err != nil {
+		git.AbortMerge(s.Worktree)
+		return stuck("finish merge: %v", err)
+	}
+	// AI-resolved code needs the full loop and my approval again.
+	s.State = state.Checks
 	return nil
 }
 
@@ -513,13 +692,15 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 		n, _ := filepath.Glob(filepath.Join(logDir, "*"))
 		st.LogPath = filepath.Join(logDir, fmt.Sprintf("%02d-%s.jsonl", len(n)+1, step))
 
+		if err := e.acquire(ctx); err != nil {
+			return nil, err
+		}
 		e.say("%s: %s (%s)…", id, step, st.Model)
 		start := e.Now()
 		res, err := e.Claude.Run(ctx, st)
+		e.release()
 		if res != nil {
-			if res.RateLimit != nil {
-				e.rate = res.RateLimit
-			}
+			e.Usage.update(res.RateLimit, e.Now())
 			e.Store.AddRun(state.Run{
 				TaskID: id, Step: step, SessionID: res.SessionID, Subtype: res.Subtype, IsError: res.IsError,
 				CostUSD: res.CostUSD, Turns: res.NumTurns, InputTokens: res.Usage.InputTokens,
@@ -530,6 +711,8 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 					at = e.Now().Add(15 * time.Minute)
 				}
 				e.say("%s: usage limit hit; waiting until %s", id, at.Format("Jan 2 15:04"))
+				e.Usage.recordHit(LimitHit{At: e.Now(), Until: at, Why: "limit hit"})
+				e.Store.Event(id, "usage", "limit hit; waiting until "+at.Format(time.RFC3339))
 				if err := e.Sleep(ctx, at.Sub(e.Now())+time.Minute); err != nil {
 					return nil, err
 				}
@@ -551,29 +734,40 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 
 // waitForUsage sleeps while any usage window is at or over the pause level.
 func (e *Engine) waitForUsage(ctx context.Context) error {
-	if e.rate == nil || e.UsagePauseAt <= 0 {
-		return nil
-	}
-	var until time.Time
-	for name, w := range e.rate.Windows {
-		reset := time.Unix(w.ResetsAt, 0)
-		if w.Utilization >= e.UsagePauseAt && reset.After(e.Now()) && reset.After(until) {
-			until = reset
-			e.say("usage %s at %.0f%% (pause at %.0f%%)", name, w.Utilization*100, e.UsagePauseAt*100)
-		}
-	}
+	until, why := e.Usage.pauseUntil(e.Now())
 	if until.IsZero() {
 		return nil
 	}
-	e.say("pausing until %s", until.Format("Jan 2 15:04"))
+	e.say("usage %s at or over %.0f%%; pausing until %s", why, e.Usage.PauseAt*100, until.Format("Jan 2 15:04"))
+	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why + " over pause level"})
 	if err := e.Sleep(ctx, until.Sub(e.Now())+time.Minute); err != nil {
 		return err
 	}
-	e.rate = nil // unknown again until the next step reports it
+	e.Usage.clear()
 	return nil
 }
 
+func (e *Engine) acquire(ctx context.Context) error {
+	for i, l := range e.Slots {
+		if err := l.acquire(ctx); err != nil {
+			for _, held := range e.Slots[:i] {
+				held.release()
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) release() {
+	for i := len(e.Slots) - 1; i >= 0; i-- {
+		e.Slots[i].release()
+	}
+}
+
 func (e *Engine) say(format string, a ...any) {
+	e.outMu.Lock()
+	defer e.outMu.Unlock()
 	if e.Out != nil {
 		fmt.Fprintf(e.Out, "%s %s\n", e.Now().Format("15:04:05"), fmt.Sprintf(format, a...))
 	}

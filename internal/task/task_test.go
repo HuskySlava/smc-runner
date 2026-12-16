@@ -38,8 +38,13 @@ func TestLoadDirDuplicate(t *testing.T) {
 	f := "---\nid: X\ntitle: T\nrepo: r\n---\nbody\n"
 	os.WriteFile(filepath.Join(dir, "a.md"), []byte(f), 0o644)
 	os.WriteFile(filepath.Join(dir, "b.md"), []byte(f), 0o644)
-	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "duplicate") {
-		t.Fatalf("want duplicate error, got %v", err)
+	os.WriteFile(filepath.Join(dir, "c.md"), []byte("broken"), 0o644)
+	ts, err := LoadDir(dir)
+	if err == nil || !strings.Contains(err.Error(), "duplicate") || !strings.Contains(err.Error(), "c.md") {
+		t.Fatalf("want duplicate and parse errors, got %v", err)
+	}
+	if len(ts) != 1 {
+		t.Fatalf("the valid task should still load, got %d", len(ts))
 	}
 }
 

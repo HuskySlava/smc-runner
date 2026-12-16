@@ -17,6 +17,7 @@ const (
 	Planning     = "planning"      // write or fix the plan
 	PlanReview   = "plan_review"   // AI reviews the plan
 	PlanApproval = "plan_approval" // waits for me
+	PlanApproved = "plan_approved" // waits for its blockers to merge
 	Coding       = "coding"        // write or fix the code
 	Checks       = "checks"        // tests and lint
 	CodeReview   = "code_review"   // AI reviews the PR
@@ -43,14 +44,34 @@ type Task struct {
 	PlanVersion int    `json:"plan_version,omitempty"`
 	PlanRounds  int    `json:"plan_rounds,omitempty"` // AI plan review declines in a row
 
+	// What the current plan was made from; a change makes it stale.
+	TaskHash     string         `json:"task_hash,omitempty"`
+	BlockerPlans map[string]int `json:"blocker_plans,omitempty"` // blocker id → its plan version
+
 	CodeSession string `json:"code_session,omitempty"`
 	CodeRounds  int    `json:"code_rounds,omitempty"` // check failures + AI code review declines in a row
 
 	Feedback string `json:"feedback,omitempty"` // input for the next fix
 
+	ConflictTries int `json:"conflict_tries,omitempty"` // AI conflict resolutions since my last approval
+
 	PRNumber int       `json:"pr_number,omitempty"`
 	PRURL    string    `json:"pr_url,omitempty"`
 	ReadyAt  time.Time `json:"ready_at,omitzero"` // PR marked ready; my comments after this are feedback
+}
+
+// PlanIsApproved is true once I (or auto) approved the plan, including when
+// the task got stuck later.
+func (t *Task) PlanIsApproved() bool {
+	st := t.State
+	if st == NeedsMe {
+		st = t.StuckFrom
+	}
+	switch st {
+	case PlanApproved, Coding, Checks, CodeReview, CodeApproval, Merging, Done:
+		return true
+	}
+	return false
 }
 
 // Run is one AI step run, for logs and reports.
