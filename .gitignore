@@ -4,3 +4,4 @@
 # Miscellaneous
 *.local.*
 /tmp
+/bin
