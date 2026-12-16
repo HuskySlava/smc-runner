@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"smc-runner/internal/git"
+	"sort"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -32,6 +35,7 @@ const usage = `smc - run coding tasks through Claude Code
 
   smc init    <project-dir>             create <project-dir>/.smc with a sample config
   smc status  <project-dir>             list tasks and their state
+  smc check   <project-dir>             validate project.yaml, repos and task files
   smc show    <project-dir> <task-id>   one task: state, PR, plan, runs
   smc run     <project-dir> [task-id]   run the whole gantt (or one task); waits at approvals
   smc serve   [-addr host:port]         run every project in the global config, with the web page
@@ -63,6 +67,8 @@ func main() {
 		err = need(args, 1, func() error { return initProject(args[0]) })
 	case "status":
 		err = need(args, 1, func() error { return status(args[0]) })
+	case "check":
+		err = need(args, 1, func() error { return check(args[0]) })
 	case "show":
 		err = need(args, 2, func() error { return show(args[0], args[1]) })
 	case "run":
@@ -364,6 +370,51 @@ func status(dir string) error {
 	return w.Flush()
 }
 
+// check validates a project without touching its state, for setup.
+func check(dir string) error {
+	cfg, err := config.LoadProject(dir)
+	if err != nil {
+		return err
+	}
+	var bad []string
+	if len(cfg.Repos) == 0 {
+		bad = append(bad, "project.yaml: no repos")
+	}
+	for name := range cfg.Repos {
+		rd := filepath.Join(cfg.Dir, name)
+		if _, err := os.Stat(filepath.Join(rd, ".git")); err != nil {
+			bad = append(bad, fmt.Sprintf("repo %s: %s is not a git repo", name, rd))
+			continue
+		}
+		if _, err := git.Run(rd, "remote", "get-url", "origin"); err != nil {
+			bad = append(bad, fmt.Sprintf("repo %s: no origin remote", name))
+		}
+		if _, err := git.Run(rd, "rev-parse", "--verify", "-q", "origin/"+cfg.BaseBranch); err != nil {
+			bad = append(bad, fmt.Sprintf("repo %s: no origin/%s (fetch it, or set base_branch)", name, cfg.BaseBranch))
+		}
+	}
+	tasks, err := task.LoadDir(filepath.Join(config.SMCDir(cfg.Dir), "tasks"))
+	if err != nil {
+		for _, e := range strings.Split(err.Error(), "\n") {
+			bad = append(bad, e)
+		}
+	}
+	probs := scheduler.Problems(cfg, tasks)
+	ids := make([]string, 0, len(probs))
+	for id := range probs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		bad = append(bad, id+": "+probs[id])
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("%d problem(s):\n  %s", len(bad), strings.Join(bad, "\n  "))
+	}
+	fmt.Printf("ok: %d repo(s), %d task(s)\n", len(cfg.Repos), len(tasks))
+	return nil
+}
+
 func show(dir, id string) error {
 	p, err := openProject(dir)
 	if err != nil {
@@ -406,6 +457,9 @@ func show(dir, id string) error {
 	return w.Flush()
 }
 
+//go:embed guide.md
+var guide []byte
+
 const sampleProject = `# smc project config. Repos are folders next to .smc/.
 base_branch: main
 commit_format: "{id} - {title} - {summary}"
@@ -444,7 +498,11 @@ func initProject(dir string) error {
 	if err := os.WriteFile(filepath.Join(smc, "project.yaml"), []byte(sampleProject), 0o644); err != nil {
 		return err
 	}
-	fmt.Printf("created %s\nedit project.yaml, then add task files to %s\n", smc, filepath.Join(smc, "tasks"))
+	if err := os.WriteFile(filepath.Join(smc, "GUIDE.md"), guide, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("created %s\nedit project.yaml, then add task files to %s\n(or ask an AI to read %s and set it up with you)\n",
+		smc, filepath.Join(smc, "tasks"), filepath.Join(smc, "GUIDE.md"))
 	return nil
 }
 

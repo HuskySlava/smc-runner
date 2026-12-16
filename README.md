@@ -51,6 +51,8 @@ depends_on: [CT-1735]
 Add rate limiting to the login endpoint…
 ```
 
+`smc init` also writes `.smc/GUIDE.md`: point an AI at it ("read .smc/GUIDE.md and set this project up with me") and it walks you through the config and the gantt. Run `smc check <project>` to validate.
+
 Edit, add or remove task files any time. A plan that isn't coded yet is redone when its task or a blocker's plan changes.
 
 ## Run

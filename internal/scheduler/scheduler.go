@@ -263,9 +263,21 @@ func (p *Project) reload() {
 	for _, t := range tasks {
 		byID[t.ID] = t
 	}
+	problems := Problems(p.Cfg, tasks)
+	p.mu.Lock()
+	p.tasks, p.byID, p.loadErr, p.problems = tasks, byID, err, problems
+	p.mu.Unlock()
+}
+
+// Problems maps each task that can't be scheduled to the reason.
+func Problems(cfg *config.Project, tasks []*task.Task) map[string]string {
+	byID := map[string]*task.Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
 	problems := map[string]string{}
 	for _, t := range tasks {
-		if _, ok := p.Cfg.Repos[t.Repo]; !ok {
+		if _, ok := cfg.Repos[t.Repo]; !ok {
 			problems[t.ID] = fmt.Sprintf("repo %q is not in project.yaml", t.Repo)
 			continue
 		}
@@ -278,9 +290,7 @@ func (p *Project) reload() {
 	for id, cycle := range cycles(tasks) {
 		problems[id] = "dependency cycle: " + cycle
 	}
-	p.mu.Lock()
-	p.tasks, p.byID, p.loadErr, p.problems = tasks, byID, err, problems
-	p.mu.Unlock()
+	return problems
 }
 
 // cycles maps every task on a dependency cycle to a description of it.
