@@ -161,8 +161,9 @@ func run(cfgPath, dir, id string) error {
 			fmt.Printf("%s is cancelled\n", id)
 			return nil
 		case state.PlanApproval, state.CodeApproval:
-			if told != s.State {
-				told = s.State
+			// The same gate can come back after a decline: key it by round too.
+			if gate := fmt.Sprintf("%s/%d/%d", s.State, s.PlanVersion, s.ReadyAt.UnixNano()); told != gate {
+				told = gate
 				what := "plan: " + filepath.Join(config.SMCDir(p.cfg.Dir), "plans", id, "plan.md")
 				if s.State == state.CodeApproval {
 					what = "PR: " + s.PRURL + " (comment on the PR, then decline, to ask for changes)"
