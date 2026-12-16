@@ -1,0 +1,36 @@
+{{define "report.html"}}{{template "head" .}}
+{{with .Data}}
+<h1>Report · {{.Proj}}</h1>
+<div class="stats">
+  <div><b>{{.Done}}/{{len .Tasks}}</b><span>merged</span></div>
+  <div><b>{{dur .Time}}</b><span>AI time</span></div>
+  <div><b>{{.Turns}}</b><span>turns</span></div>
+  <div><b>{{money .Cost}}</b><span>est. cost</span></div>
+</div>
+<p class="muted small">Cost is Claude Code's list-price estimate. On a Max plan it isn't your bill; usage is what counts.</p>
+
+<h2>By task</h2>
+<table>
+  <thead><tr><th>Task</th><th>State</th><th>Retries</th><th>Steps (runs · time)</th><th>Time</th><th>Turns</th><th>Cost</th></tr></thead>
+  <tbody>
+  {{range .Tasks}}
+  <tr>
+    <td><a href="/p/{{$.Data.Proj}}/t/{{.View.Task.ID}}"><b>{{.View.Task.ID}}</b> {{.View.Task.Title}}</a></td>
+    <td>{{template "badge" .View}}</td>
+    <td>{{.Retries}}</td>
+    <td class="small">{{range .Steps}}{{steps .Step}} {{.Runs}}× {{dur .Time}}<br>{{end}}</td>
+    <td>{{dur .Time}}</td><td>{{.Turns}}</td><td>{{money .Cost}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+
+<h2>By step</h2>
+<table>
+  <thead><tr><th>Step</th><th>Runs</th><th>Time</th><th>Turns</th><th>Cost</th></tr></thead>
+  <tbody>
+  {{range .ByStep}}<tr><td>{{steps .Step}}</td><td>{{.Runs}}</td><td>{{dur .Time}}</td><td>{{.Turns}}</td><td>{{money .Cost}}</td></tr>{{end}}
+  </tbody>
+</table>
+{{end}}
+{{template "foot" .}}{{end}}

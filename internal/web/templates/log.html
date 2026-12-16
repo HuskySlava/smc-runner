@@ -1,0 +1,12 @@
+{{define "log.html"}}{{template "head" .}}
+{{with .Data}}
+<div class="title-row"><h1>{{.File}}</h1><span class="grow"></span><a href="?raw=1">raw</a></div>
+{{if .Entries}}
+<ol class="steps">
+  {{range .Entries}}
+  <li class="e-{{.Kind}}"><div class="e-title">{{.Title}}</div>{{if .Body}}<pre>{{.Body}}</pre>{{end}}</li>
+  {{end}}
+</ol>
+{{else}}<pre class="log">{{.Raw}}</pre>{{end}}
+{{end}}
+{{template "foot" .}}{{end}}

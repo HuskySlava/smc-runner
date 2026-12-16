@@ -1,0 +1,108 @@
+package scheduler
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"smc-runner/internal/pipeline"
+	"smc-runner/internal/state"
+)
+
+// Decide approves or declines the gate the task waits at. planEdit, if set
+// and different, replaces the plan file first (my edits).
+func (p *Project) Decide(id string, approve bool, msg, planEdit string) error {
+	s, err := p.Store.Get(id)
+	if err != nil {
+		return err
+	}
+	if s.State != state.PlanApproval && s.State != state.CodeApproval {
+		return fmt.Errorf("%s is %s, not waiting for approval", id, s.State)
+	}
+	if s.State == state.PlanApproval && strings.TrimSpace(planEdit) != "" {
+		path := pipeline.PlanPath(p.Dir(), id)
+		cur, _ := os.ReadFile(path)
+		edit := strings.ReplaceAll(planEdit, "\r\n", "\n")
+		if strings.TrimSpace(edit) != strings.TrimSpace(string(cur)) {
+			if err := os.WriteFile(path, []byte(edit), 0o644); err != nil {
+				return err
+			}
+			p.Store.Event(id, "plan", "edited by me")
+			if !approve && strings.TrimSpace(msg) == "" {
+				msg = "I edited the plan file. Review my edits and produce the full plan with them applied."
+			}
+		}
+	}
+	if err := p.Store.Decide(state.Decision{TaskID: id, Gate: s.State, Approve: approve, Message: msg}); err != nil {
+		return err
+	}
+	verb := "declined"
+	if approve {
+		verb = "approved"
+	}
+	p.Store.Event(id, "decision", verb+" "+strings.TrimSuffix(s.State, "_approval"))
+	p.Wake()
+	return nil
+}
+
+// Retry sends a stuck task back to where it got stuck, with an optional hint.
+func (p *Project) Retry(id, hint string) error {
+	s, err := p.Store.Get(id)
+	if err != nil {
+		return err
+	}
+	if s.State != state.NeedsMe {
+		return fmt.Errorf("%s is %s, not stuck", id, s.State)
+	}
+	s.State, s.Reason, s.PlanRounds, s.CodeRounds = s.StuckFrom, "", 0, 0
+	if s.State == "" {
+		s.State = state.New
+	}
+	if hint = strings.TrimSpace(hint); hint != "" {
+		s.Feedback = strings.TrimSpace(s.Feedback + "\n\nHint from the human: " + hint)
+	}
+	if err := p.Store.Put(s); err != nil {
+		return err
+	}
+	p.Store.Event(id, "retry", hint)
+	p.Wake()
+	return nil
+}
+
+// Cancel stops the task (if it's running) and marks it cancelled. Its
+// worktree and PR are kept.
+func (p *Project) Cancel(id string) error {
+	p.mu.Lock()
+	stop := p.cancels[id]
+	p.mu.Unlock()
+	if stop != nil {
+		stop()
+		p.waitStopped(id)
+	}
+	s, err := p.Store.Get(id)
+	if err != nil {
+		return err
+	}
+	if s.State == state.Done {
+		return fmt.Errorf("%s is already done", id)
+	}
+	s.StuckFrom, s.State = s.State, state.Cancelled
+	if err := p.Store.Put(s); err != nil {
+		return err
+	}
+	p.Store.Event(id, "state", state.Cancelled)
+	p.Wake()
+	return nil
+}
+
+func (p *Project) waitStopped(id string) {
+	for {
+		p.mu.Lock()
+		running, stopped := p.running[id], p.stopped
+		p.mu.Unlock()
+		if !running {
+			return
+		}
+		<-stopped
+	}
+}

@@ -1,0 +1,602 @@
+// Package web is the local web page: what needs me, the gantt, approvals,
+// logs and reports. It only listens on localhost.
+package web
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"smc-runner/internal/pipeline"
+	"smc-runner/internal/scheduler"
+	"smc-runner/internal/state"
+)
+
+//go:embed templates/*.html static/*
+var files embed.FS
+
+type Server struct {
+	Hub   *scheduler.Hub
+	Usage *pipeline.Usage
+
+	token string
+	tmpl  *template.Template
+}
+
+// Handler builds the HTTP handler.
+func (s *Server) Handler() (http.Handler, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	s.token = hex.EncodeToString(b)
+	t, err := template.New("").Funcs(funcs).ParseFS(files, "templates/*.html")
+	if err != nil {
+		return nil, err
+	}
+	s.tmpl = t
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /static/", http.FileServerFS(files))
+	mux.HandleFunc("GET /{$}", s.home)
+	mux.HandleFunc("POST /projects", s.addProject)
+	mux.HandleFunc("GET /p/{proj}", s.project)
+	mux.HandleFunc("GET /p/{proj}/report", s.report)
+	mux.HandleFunc("GET /p/{proj}/t/{id}", s.task)
+	mux.HandleFunc("GET /p/{proj}/t/{id}/plan/{file}", s.planFile)
+	mux.HandleFunc("GET /p/{proj}/t/{id}/log/{file}", s.logFile)
+	mux.HandleFunc("POST /p/{proj}/t/{id}/{action}", s.action)
+	return s.guard(mux), nil
+}
+
+// guard rejects requests that don't come to localhost (DNS rebinding) and
+// POSTs without this process's token (other sites posting to localhost).
+func (s *Server) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			http.Error(w, "localhost only", http.StatusForbidden)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if subtle.ConstantTimeCompare([]byte(r.FormValue("token")), []byte(s.token)) != 1 {
+				http.Error(w, "bad or missing token; reload the page", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type page struct {
+	Title   string
+	Token   string
+	Flash   string
+	Error   string
+	Crumbs  []crumb
+	Data    any
+	NeedsMe int
+}
+
+type crumb struct{ Name, URL string }
+
+func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, p page) {
+	p.Token = s.token
+	p.Flash = r.URL.Query().Get("flash")
+	if p.Error == "" {
+		p.Error = r.URL.Query().Get("error")
+	}
+	for _, pr := range s.Hub.Projects() {
+		for _, v := range pr.Snapshot().Tasks {
+			if v.NeedsMe {
+				p.NeedsMe++
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.ExecuteTemplate(w, name, p); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func back(w http.ResponseWriter, r *http.Request, url, flash string, err error) {
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	if err != nil {
+		url += sep + "error=" + template.URLQueryEscaper(err.Error())
+	} else if flash != "" {
+		url += sep + "flash=" + template.URLQueryEscaper(flash)
+	}
+	http.Redirect(w, r, url, http.StatusSeeOther)
+}
+
+// ---- home ----
+
+type inboxItem struct {
+	Project string
+	View    scheduler.TaskView
+}
+
+type homeData struct {
+	Inbox    []inboxItem
+	Projects []projectSummary
+	Errors   map[string]string
+	Windows  []pipeline.Window
+	Hits     []pipeline.LimitHit
+	SeenAt   time.Time
+	PauseAt  float64
+}
+
+type projectSummary struct {
+	Name, Dir                     string
+	Total, Done, Running, NeedsMe int
+	LoadErr                       string
+}
+
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	var d homeData
+	for _, p := range s.Hub.Projects() {
+		snap := p.Snapshot()
+		sum := projectSummary{Name: snap.Name, Dir: snap.Dir, Total: len(snap.Tasks), Running: snap.Running, LoadErr: snap.LoadErr}
+		for _, v := range snap.Tasks {
+			if v.State.State == state.Done {
+				sum.Done++
+			}
+			if v.NeedsMe {
+				sum.NeedsMe++
+				d.Inbox = append(d.Inbox, inboxItem{Project: snap.Name, View: v})
+			}
+		}
+		d.Projects = append(d.Projects, sum)
+	}
+	d.Errors = s.Hub.Errors()
+	d.Windows, d.Hits, d.SeenAt = s.Usage.Snapshot()
+	if s.Usage != nil {
+		d.PauseAt = s.Usage.PauseAt
+	}
+	sort.Slice(d.Hits, func(i, j int) bool { return d.Hits[i].At.After(d.Hits[j].At) })
+	s.render(w, r, "home.html", page{Title: "smc", Data: d})
+}
+
+func (s *Server) addProject(w http.ResponseWriter, r *http.Request) {
+	dir := strings.TrimSpace(r.FormValue("dir"))
+	if strings.HasPrefix(dir, "~/") {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, dir[2:])
+	}
+	if dir == "" {
+		back(w, r, "/", "", fmt.Errorf("enter a project folder"))
+		return
+	}
+	p, err := s.Hub.Add(dir)
+	if p == nil {
+		back(w, r, "/", "", err)
+		return
+	}
+	back(w, r, "/p/"+p.Name, "added "+p.Name, err)
+}
+
+// ---- project ----
+
+type projectData struct {
+	Snap      scheduler.Snapshot
+	Levels    []int
+	Approvals string
+}
+
+func (s *Server) projectOr404(w http.ResponseWriter, r *http.Request) *scheduler.Project {
+	p := s.Hub.Project(r.PathValue("proj"))
+	if p == nil {
+		http.NotFound(w, r)
+	}
+	return p
+}
+
+func (s *Server) project(w http.ResponseWriter, r *http.Request) {
+	p := s.projectOr404(w, r)
+	if p == nil {
+		return
+	}
+	snap := p.Snapshot()
+	scheduler.SortByDepth(snap.Tasks)
+	max := 0
+	for _, v := range snap.Tasks {
+		if v.Depth > max {
+			max = v.Depth
+		}
+	}
+	levels := make([]int, max+1)
+	for i := range levels {
+		levels[i] = i
+	}
+	if len(snap.Log) > 40 {
+		snap.Log = snap.Log[len(snap.Log)-40:]
+	}
+	d := projectData{Snap: snap, Levels: levels,
+		Approvals: "plan " + p.Cfg.Approvals.Plan + ", code " + p.Cfg.Approvals.Code}
+	s.render(w, r, "project.html", page{Title: snap.Name, Crumbs: []crumb{{snap.Name, ""}}, Data: d})
+}
+
+// ---- task ----
+
+type taskData struct {
+	Proj     string
+	View     scheduler.TaskView
+	Plan     string
+	Versions []string
+	Runs     []state.Run
+	Logs     []string
+	Events   []state.Event
+	Cost     float64
+}
+
+func (s *Server) view(p *scheduler.Project, id string) (scheduler.TaskView, bool) {
+	for _, v := range p.Snapshot().Tasks {
+		if v.Task.ID == id {
+			return v, true
+		}
+	}
+	return scheduler.TaskView{}, false
+}
+
+func (s *Server) task(w http.ResponseWriter, r *http.Request) {
+	p := s.projectOr404(w, r)
+	if p == nil {
+		return
+	}
+	id := r.PathValue("id")
+	v, ok := s.view(p, id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	d := taskData{Proj: p.Name, View: v}
+	if b, err := os.ReadFile(pipeline.PlanPath(p.Dir(), id)); err == nil {
+		d.Plan = string(b)
+	}
+	vs, _ := filepath.Glob(filepath.Join(filepath.Dir(pipeline.PlanPath(p.Dir(), id)), "plan-v*.md"))
+	sort.Slice(vs, func(i, j int) bool { return planNum(vs[i]) < planNum(vs[j]) })
+	for _, f := range vs {
+		d.Versions = append(d.Versions, filepath.Base(f))
+	}
+	d.Runs, _ = p.Store.Runs(id)
+	for _, r := range d.Runs {
+		d.Cost += r.CostUSD
+	}
+	if ls, _ := os.ReadDir(pipeline.LogDir(p.Dir(), id)); ls != nil {
+		for _, l := range ls {
+			d.Logs = append(d.Logs, l.Name())
+		}
+	}
+	d.Events, _ = p.Store.Events(id, 30)
+	s.render(w, r, "task.html", page{Title: id + " · " + p.Name,
+		Crumbs: []crumb{{p.Name, "/p/" + p.Name}, {id, ""}}, Data: d})
+}
+
+func planNum(path string) int {
+	var n int
+	fmt.Sscanf(strings.TrimPrefix(filepath.Base(path), "plan-v"), "%d", &n)
+	return n
+}
+
+func (s *Server) action(w http.ResponseWriter, r *http.Request) {
+	p := s.projectOr404(w, r)
+	if p == nil {
+		return
+	}
+	id := r.PathValue("id")
+	url := "/p/" + p.Name + "/t/" + id
+	msg := strings.TrimSpace(r.FormValue("message"))
+	var err error
+	var flash string
+	switch r.PathValue("action") {
+	case "approve":
+		err, flash = p.Decide(id, true, msg, r.FormValue("plan")), "approved"
+	case "decline":
+		err, flash = p.Decide(id, false, msg, r.FormValue("plan")), "declined; the AI will rework it"
+	case "retry":
+		err, flash = p.Retry(id, msg), "retrying"
+	case "cancel":
+		err, flash = p.Cancel(id), "cancelled"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	back(w, r, url, flash, err)
+}
+
+// safeFile returns dir/name if name is a plain file name inside dir.
+func safeFile(dir, name string) (string, bool) {
+	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+		return "", false
+	}
+	path := filepath.Join(dir, name)
+	if fi, err := os.Stat(path); err != nil || fi.IsDir() {
+		return "", false
+	}
+	return path, true
+}
+
+func (s *Server) planFile(w http.ResponseWriter, r *http.Request) {
+	p := s.projectOr404(w, r)
+	if p == nil {
+		return
+	}
+	path, ok := safeFile(filepath.Dir(pipeline.PlanPath(p.Dir(), r.PathValue("id"))), r.PathValue("file"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	http.ServeFile(w, r, path)
+}
+
+// ---- logs ----
+
+type logEntry struct {
+	Kind  string // text, tool, result, error, info
+	Title string
+	Body  string
+}
+
+type logData struct {
+	Proj, ID, File string
+	Entries        []logEntry
+	Raw            string
+}
+
+func (s *Server) logFile(w http.ResponseWriter, r *http.Request) {
+	p := s.projectOr404(w, r)
+	if p == nil {
+		return
+	}
+	id, name := r.PathValue("id"), r.PathValue("file")
+	path, ok := safeFile(pipeline.LogDir(p.Dir(), id), name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if r.URL.Query().Get("raw") != "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		http.ServeFile(w, r, path)
+		return
+	}
+	d := logData{Proj: p.Name, ID: id, File: name}
+	if strings.HasSuffix(name, ".jsonl") {
+		d.Entries = summarize(path)
+	} else {
+		b, _ := os.ReadFile(path)
+		d.Raw = string(b)
+	}
+	s.render(w, r, "log.html", page{Title: name + " · " + id,
+		Crumbs: []crumb{{p.Name, "/p/" + p.Name}, {id, "/p/" + p.Name + "/t/" + id}, {name, ""}}, Data: d})
+}
+
+// summarize turns a stream-json log into readable steps.
+func summarize(path string) []logEntry {
+	f, err := os.Open(path)
+	if err != nil {
+		return []logEntry{{Kind: "error", Title: "can't open", Body: err.Error()}}
+	}
+	defer f.Close()
+	var out []logEntry
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		var e struct {
+			Type, Subtype string
+			Model         string   `json:"model"`
+			Tools         []string `json:"tools"`
+			Message       struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+			Result    string  `json:"result"`
+			IsError   bool    `json:"is_error"`
+			NumTurns  int     `json:"num_turns"`
+			Cost      float64 `json:"total_cost_usd"`
+			Duration  int64   `json:"duration_ms"`
+			Error     string  `json:"error"`
+			Attempt   int     `json:"attempt"`
+			RateLimit *struct {
+				Status string `json:"status"`
+			} `json:"rate_limit_info"`
+		}
+		if json.Unmarshal(sc.Bytes(), &e) != nil {
+			continue
+		}
+		switch e.Type {
+		case "system":
+			switch e.Subtype {
+			case "init":
+				out = append(out, logEntry{Kind: "info", Title: "start · " + e.Model, Body: "tools: " + strings.Join(e.Tools, ", ")})
+			case "api_retry":
+				out = append(out, logEntry{Kind: "error", Title: fmt.Sprintf("API retry %d", e.Attempt), Body: e.Error})
+			}
+		case "assistant", "user":
+			var items []struct {
+				Type    string          `json:"type"`
+				Text    string          `json:"text"`
+				Name    string          `json:"name"`
+				Input   json.RawMessage `json:"input"`
+				Content json.RawMessage `json:"content"`
+				IsError bool            `json:"is_error"`
+			}
+			if json.Unmarshal(e.Message.Content, &items) != nil {
+				continue
+			}
+			for _, it := range items {
+				switch it.Type {
+				case "text":
+					if strings.TrimSpace(it.Text) != "" {
+						out = append(out, logEntry{Kind: "text", Title: "Claude", Body: it.Text})
+					}
+				case "tool_use":
+					out = append(out, logEntry{Kind: "tool", Title: it.Name, Body: toolInput(it.Input)})
+				case "tool_result":
+					body := toolResult(it.Content)
+					kind := "result"
+					if it.IsError {
+						kind = "error"
+					}
+					out = append(out, logEntry{Kind: kind, Title: "result", Body: clip(body, 1500)})
+				}
+			}
+		case "result":
+			title := fmt.Sprintf("done · %s · %d turns · %s · ≈$%.3f", e.Subtype, e.NumTurns,
+				(time.Duration(e.Duration) * time.Millisecond).Round(time.Second), e.Cost)
+			kind := "info"
+			if e.IsError {
+				kind = "error"
+			}
+			out = append(out, logEntry{Kind: kind, Title: title, Body: clip(e.Result, 4000)})
+		}
+	}
+	return out
+}
+
+func toolInput(raw json.RawMessage) string {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return string(raw)
+	}
+	for _, k := range []string{"command", "file_path", "pattern", "path"} {
+		if v, ok := m[k].(string); ok {
+			rest := ""
+			if k == "pattern" {
+				if p, ok := m["path"].(string); ok {
+					rest = "  in " + p
+				}
+			}
+			return v + rest
+		}
+	}
+	b, _ := json.Marshal(m)
+	return clip(string(b), 600)
+}
+
+func toolResult(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		for _, p := range parts {
+			b.WriteString(p.Text)
+		}
+		return b.String()
+	}
+	return string(raw)
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "\n… (cut; see raw log)"
+}
+
+// ---- report ----
+
+type stepStat struct {
+	Step        string
+	Runs, Turns int
+	Time        time.Duration
+	Cost        float64
+}
+
+type taskReport struct {
+	View    scheduler.TaskView
+	Steps   []stepStat
+	Retries int
+	Time    time.Duration
+	Cost    float64
+	Turns   int
+}
+
+type reportData struct {
+	Proj        string
+	Tasks       []taskReport
+	ByStep      []stepStat
+	Time        time.Duration
+	Cost        float64
+	Turns, Done int
+}
+
+func (s *Server) report(w http.ResponseWriter, r *http.Request) {
+	p := s.projectOr404(w, r)
+	if p == nil {
+		return
+	}
+	snap := p.Snapshot()
+	d := reportData{Proj: p.Name}
+	all := map[string]*stepStat{}
+	for _, v := range snap.Tasks {
+		tr := taskReport{View: v}
+		runs, _ := p.Store.Runs(v.Task.ID)
+		per := map[string]*stepStat{}
+		for _, run := range runs {
+			for _, m := range []map[string]*stepStat{per, all} {
+				st := m[run.Step]
+				if st == nil {
+					st = &stepStat{Step: run.Step}
+					m[run.Step] = st
+				}
+				st.Runs++
+				st.Turns += run.Turns
+				st.Time += time.Duration(run.DurationMS) * time.Millisecond
+				st.Cost += run.CostUSD
+			}
+			tr.Time += time.Duration(run.DurationMS) * time.Millisecond
+			tr.Cost += run.CostUSD
+			tr.Turns += run.Turns
+		}
+		for _, st := range per {
+			tr.Steps = append(tr.Steps, *st)
+			tr.Retries += st.Runs - 1
+		}
+		sort.Slice(tr.Steps, func(i, j int) bool { return stepOrder(tr.Steps[i].Step) < stepOrder(tr.Steps[j].Step) })
+		d.Tasks = append(d.Tasks, tr)
+		d.Time += tr.Time
+		d.Cost += tr.Cost
+		d.Turns += tr.Turns
+		if v.State.State == state.Done {
+			d.Done++
+		}
+	}
+	for _, st := range all {
+		d.ByStep = append(d.ByStep, *st)
+	}
+	sort.Slice(d.ByStep, func(i, j int) bool { return stepOrder(d.ByStep[i].Step) < stepOrder(d.ByStep[j].Step) })
+	s.render(w, r, "report.html", page{Title: "report · " + p.Name,
+		Crumbs: []crumb{{p.Name, "/p/" + p.Name}, {"report", ""}}, Data: d})
+}
+
+func stepOrder(s string) int {
+	for i, n := range []string{"plan", "plan_review", "code", "code_review", "resolve", "commit_message"} {
+		if n == s {
+			return i
+		}
+	}
+	return 99
+}

@@ -2,8 +2,10 @@ package pipeline
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 
+	"smc-runner/internal/config"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
 )
@@ -73,4 +75,14 @@ func Replan(store *state.Store, s *state.Task, why string) error {
 		return err
 	}
 	return store.Event(s.ID, "stale", why)
+}
+
+// PlanPath is the task's current plan file.
+func PlanPath(projectDir, id string) string {
+	return filepath.Join(config.SMCDir(projectDir), "plans", id, "plan.md")
+}
+
+// LogDir holds the task's step logs.
+func LogDir(projectDir, id string) string {
+	return filepath.Join(config.SMCDir(projectDir), "logs", id)
 }

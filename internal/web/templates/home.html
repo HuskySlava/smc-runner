@@ -1,0 +1,70 @@
+{{define "home.html"}}{{template "head" .}}
+{{with .Data}}
+<section id="inbox" data-live>
+  <h2>Needs you</h2>
+  {{if .Inbox}}
+  <ul class="inbox">
+    {{range .Inbox}}
+    <li class="{{class .View}}">
+      <a href="/p/{{.Project}}/t/{{.View.Task.ID}}"><b>{{.View.Task.ID}}</b> {{.View.Task.Title}}</a>
+      <span class="muted">{{.Project}}</span>
+      {{template "badge" .View}}
+      {{with .View.Problem}}<div class="why">{{.}}</div>{{end}}
+      {{with .View.State.Reason}}<div class="why">{{.}}</div>{{end}}
+      {{with .View.Note}}<div class="why">{{.}}</div>{{end}}
+      {{if .View.State.PRURL}}<a class="small" href="{{.View.State.PRURL}}" target="_blank" rel="noopener">PR ↗</a>{{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{else}}<p class="muted">Nothing. Everything that can run is running.</p>{{end}}
+</section>
+
+<section id="usage" data-live>
+  <h2>Usage <span class="muted small">(Max plan · pauses at {{pct .PauseAt}} · seen {{ago .SeenAt}})</span></h2>
+  {{if .Windows}}
+  <div class="meters">
+    {{range .Windows}}
+    <div class="meter">
+      <div class="meter-head"><span>{{steps .Name}}</span><b>{{pct .Utilization}}</b></div>
+      <div class="bar"><div style="width: {{pctNum .Utilization}}%" class="{{if ge .Utilization $.Data.PauseAt}}hot{{end}}"></div></div>
+      <div class="muted small">resets {{when .ResetsAt}}</div>
+    </div>
+    {{end}}
+  </div>
+  {{else}}<p class="muted">Unknown until the next AI step reports it.</p>{{end}}
+  {{if .Hits}}
+  <details><summary>Pauses and limit hits ({{len .Hits}})</summary>
+    <ul class="plain">{{range .Hits}}<li>{{when .At}} · {{.Why}} · until {{when .Until}}</li>{{end}}</ul>
+  </details>
+  {{end}}
+</section>
+
+<section id="projects" data-live>
+  <h2>Projects</h2>
+  <table>
+    <thead><tr><th>Project</th><th>Tasks</th><th>Merged</th><th>Running</th><th>Needs you</th><th></th></tr></thead>
+    <tbody>
+    {{range .Projects}}
+    <tr>
+      <td><a href="/p/{{.Name}}"><b>{{.Name}}</b></a><div class="muted small">{{.Dir}}</div>{{with .LoadErr}}<div class="why">{{.}}</div>{{end}}</td>
+      <td>{{.Total}}</td><td>{{.Done}}</td><td>{{.Running}}</td>
+      <td>{{if .NeedsMe}}<span class="badge you">{{.NeedsMe}}</span>{{else}}0{{end}}</td>
+      <td><a class="small" href="/p/{{.Name}}/report">report</a></td>
+    </tr>
+    {{else}}<tr><td colspan="6" class="muted">No projects yet. Add one below.</td></tr>{{end}}
+    </tbody>
+  </table>
+  {{range $dir, $err := .Errors}}<p class="flash err">{{$dir}}: {{$err}}</p>{{end}}
+</section>
+{{end}}
+
+<section>
+  <h2>Add a project</h2>
+  <form method="post" action="/projects" class="row">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="text" name="dir" placeholder="/path/to/project (a folder with repos and .smc/project.yaml)" required>
+    <button>Add</button>
+  </form>
+  <p class="muted small">Create the folder's config first: <code>smc init /path/to/project</code>.</p>
+</section>
+{{template "foot" .}}{{end}}

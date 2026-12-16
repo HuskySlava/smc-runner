@@ -8,6 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,6 +25,7 @@ import (
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
+	"smc-runner/internal/web"
 )
 
 const usage = `smc - run coding tasks through Claude Code
@@ -444,6 +447,47 @@ func initProject(dir string) error {
 	return nil
 }
 
+// serve runs every project in the global config in one process, with the
+// web page, until Ctrl-C.
 func serve(cfgPath, addr string) error {
-	return fmt.Errorf("serve: not built yet")
+	g, err := config.LoadGlobal(cfgPath)
+	if err != nil {
+		return err
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return fmt.Errorf("refusing to listen on %s: the page is for localhost only", addr)
+	}
+	sh := shared(g, os.Stdout)
+	hub := &scheduler.Hub{GlobalPath: cfgPath, Shared: sh}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	hub.Start(ctx, g.Projects)
+	for dir, e := range hub.Errors() {
+		fmt.Fprintf(os.Stderr, "warning: %s: %s\n", dir, e)
+	}
+
+	ws := &web.Server{Hub: hub, Usage: sh.Usage}
+	h, err := ws.Handler()
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("smc: %d project(s), web page at http://%s (Ctrl-C to stop)\n", len(hub.Projects()), addr)
+	go srv.Serve(ln)
+	<-ctx.Done()
+	fmt.Println("\nstopping: waiting for running steps to stop…")
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv.Shutdown(shutdown)
+	hub.Wait()
+	fmt.Println("stopped; run again to continue where it left off")
+	return nil
 }

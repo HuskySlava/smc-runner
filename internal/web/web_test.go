@@ -1,0 +1,215 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"smc-runner/internal/claude"
+	"smc-runner/internal/config"
+	"smc-runner/internal/git"
+	"smc-runner/internal/github"
+	"smc-runner/internal/pipeline"
+	"smc-runner/internal/scheduler"
+	"smc-runner/internal/state"
+)
+
+type stubClaude struct{}
+
+func (stubClaude) Run(_ context.Context, st claude.Step) (*claude.Result, error) {
+	r := &claude.Result{SessionID: "s", Subtype: "success", Text: "## Goal\nThe plan"}
+	switch {
+	case strings.Contains(st.JSONSchema, "verdict"):
+		r.Structured = []byte(`{"verdict":"approve","summary":"ok","comments":[]}`)
+	case st.JSONSchema != "":
+		r.Structured = []byte(`{"summary":"Did it"}`)
+	case st.PermissionMode == "acceptEdits":
+		os.WriteFile(filepath.Join(st.Dir, "change.txt"), []byte(time.Now().String()), 0o644)
+	}
+	return r, nil
+}
+
+type stubHost struct{}
+
+func (stubHost) CreateDraftPR(string, string, string, string, string) (int, string, bool, error) {
+	return 1, "https://github.com/x/y/pull/1", true, nil
+}
+func (stubHost) Comment(string, int, string) error { return nil }
+func (stubHost) MarkReady(string, int) error       { return nil }
+func (stubHost) HumanComments(string, int, time.Time) ([]github.Comment, error) {
+	return nil, nil
+}
+func (stubHost) Mergeable(string, int) (bool, string, error)   { return true, "", nil }
+func (stubHost) SquashMerge(string, int, string, string) error { return nil }
+
+func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
+	t.Helper()
+	root := t.TempDir()
+	proj := filepath.Join(root, "shop")
+	repo := filepath.Join(proj, "app")
+	origin := filepath.Join(root, "o.git")
+	t.Setenv("GIT_AUTHOR_NAME", "T")
+	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "T")
+	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
+	for _, c := range [][]string{{root, "init", "-q", "--bare", "-b", "main", origin}} {
+		if _, err := git.Run(c[0], c[1:]...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.MkdirAll(proj, 0o755)
+	git.Run(proj, "clone", "-q", origin, repo)
+	os.WriteFile(filepath.Join(repo, "f"), []byte("x"), 0o644)
+	git.Run(repo, "add", ".")
+	git.Run(repo, "commit", "-qm", "init")
+	git.Run(repo, "push", "-q", "origin", "main")
+	smc := config.SMCDir(proj)
+	os.MkdirAll(filepath.Join(smc, "tasks"), 0o755)
+	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {}\n"), 0o644)
+	os.WriteFile(filepath.Join(smc, "tasks", "A.md"), []byte("---\nid: A\ntitle: First <b>\nrepo: app\n---\nDo A\n"), 0o644)
+	os.WriteFile(filepath.Join(smc, "tasks", "B.md"), []byte("---\nid: B\ntitle: Second\nrepo: app\ndepends_on: [A]\n---\nDo B\n"), 0o644)
+
+	usage := &pipeline.Usage{PauseAt: 0.6}
+	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
+		Claude: stubClaude{}, Host: stubHost{}, Usage: usage,
+		Sleep: func(context.Context, time.Duration) error { return nil },
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); hub.Wait() })
+	hub.Start(ctx, []string{proj})
+	s := &Server{Hub: hub, Usage: usage}
+	h, err := s.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, h, hub
+}
+
+func get(t *testing.T, h http.Handler, path string) (int, string) {
+	t.Helper()
+	r := httptest.NewRequest("GET", "http://127.0.0.1:7777"+path, nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Code, w.Body.String()
+}
+
+func post(h http.Handler, host, path string, form url.Values) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "http://"+host+path, strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func waitState(t *testing.T, hub *scheduler.Hub, id, want string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := hub.Project("shop").Store.Get(id)
+		if s.State == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	s, _ := hub.Project("shop").Store.Get(id)
+	t.Fatalf("%s: state %s (%s), want %s", id, s.State, s.Reason, want)
+}
+
+func TestPagesAndApproval(t *testing.T) {
+	s, h, hub := setup(t)
+	waitState(t, hub, "A", state.PlanApproval)
+
+	code, body := get(t, h, "/")
+	if code != 200 || !strings.Contains(body, "Needs you") || !strings.Contains(body, "plan needs you") {
+		t.Fatalf("home %d:\n%s", code, body)
+	}
+	if !strings.Contains(body, "First &lt;b&gt;") {
+		t.Fatalf("titles must be escaped")
+	}
+	code, body = get(t, h, "/p/shop")
+	if code != 200 || !strings.Contains(body, "waits for blocker plans") || !strings.Contains(body, "after A") {
+		t.Fatalf("project %d:\n%s", code, body)
+	}
+	code, body = get(t, h, "/p/shop/t/A")
+	if code != 200 || !strings.Contains(body, "Approve the plan?") || !strings.Contains(body, "The plan") {
+		t.Fatalf("task %d:\n%s", code, body)
+	}
+	if code, _ := get(t, h, "/p/shop/report"); code != 200 {
+		t.Fatalf("report %d", code)
+	}
+	if code, _ := get(t, h, "/p/nope"); code != 404 {
+		t.Fatalf("unknown project %d", code)
+	}
+
+	// No token, or not localhost: refused.
+	if w := post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{}); w.Code != 403 {
+		t.Fatalf("post without token: %d", w.Code)
+	}
+	if w := post(h, "evil.example:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}}); w.Code != 403 {
+		t.Fatalf("post from other host: %d", w.Code)
+	}
+
+	// Approve with an edited plan: saved, and the task moves on.
+	w := post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}, "plan": {"## Goal\nMy edit"}})
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "flash=approved") {
+		t.Fatalf("approve: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	b, _ := os.ReadFile(pipeline.PlanPath(hub.Project("shop").Dir(), "A"))
+	if string(b) != "## Goal\nMy edit" {
+		t.Fatalf("plan edit not saved: %q", b)
+	}
+	waitState(t, hub, "A", state.CodeApproval)
+	waitState(t, hub, "B", state.PlanApproval) // planned ahead
+
+	// Logs list and log view (the stub doesn't write logs; the real runner does).
+	logDir := pipeline.LogDir(hub.Project("shop").Dir(), "A")
+	os.WriteFile(filepath.Join(logDir, "99-code.jsonl"), []byte(
+		`{"type":"system","subtype":"init","model":"opus","tools":["Read"]}`+"\n"+
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"Looking"},{"type":"tool_use","name":"Bash","input":{"command":"go test ./..."}}]}}`+"\n"+
+			`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"denied"}]}}`+"\n"+
+			`{"type":"result","subtype":"success","num_turns":3,"total_cost_usd":0.5,"result":"All done"}`+"\n"), 0o644)
+	_, body = get(t, h, "/p/shop/t/A")
+	if !strings.Contains(body, "99-code.jsonl") {
+		t.Fatalf("logs not listed:\n%s", body)
+	}
+	code, body = get(t, h, "/p/shop/t/A/log/99-code.jsonl")
+	for _, want := range []string{"start · opus", "go test ./...", "e-error", "done · success · 3 turns", "All done"} {
+		if code != 200 || !strings.Contains(body, want) {
+			t.Fatalf("log view missing %q (%d):\n%s", want, code, body)
+		}
+	}
+	if code, _ := get(t, h, "/p/shop/t/A/log/..%2Fstate.db"); code != 404 {
+		t.Fatalf("path traversal: %d", code)
+	}
+
+	// Decline the PR; approve after the fix; done.
+	post(h, "127.0.0.1:7777", "/p/shop/t/A/decline", url.Values{"token": {s.token}, "message": {"rename"}})
+	waitState(t, hub, "A", state.CodeApproval)
+	post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}})
+	waitState(t, hub, "A", state.Done)
+}
+
+func TestAddProject(t *testing.T) {
+	s, h, hub := setup(t)
+	w := post(h, "localhost:7777", "/projects", url.Values{"token": {s.token}, "dir": {"/nope/missing"}})
+	if !strings.Contains(w.Header().Get("Location"), "error=") {
+		t.Fatalf("want error, got %s", w.Header().Get("Location"))
+	}
+	other := filepath.Join(t.TempDir(), "shop")
+	os.MkdirAll(config.SMCDir(other), 0o755)
+	os.WriteFile(filepath.Join(config.SMCDir(other), "project.yaml"), []byte("repos: {}\n"), 0o644)
+	w = post(h, "localhost:7777", "/projects", url.Values{"token": {s.token}, "dir": {other}})
+	if loc := w.Header().Get("Location"); !strings.HasPrefix(loc, "/p/shop-2") {
+		t.Fatalf("want redirect to the new project, got %s", loc)
+	}
+	g, _ := config.LoadGlobal(hub.GlobalPath)
+	if len(g.Projects) != 1 || g.Projects[0] != other {
+		t.Fatalf("not saved to global config: %+v", g.Projects)
+	}
+}

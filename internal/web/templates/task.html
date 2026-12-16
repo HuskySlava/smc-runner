@@ -1,0 +1,106 @@
+{{define "task.html"}}{{template "head" .}}
+{{with .Data}}{{$v := .View}}{{$base := printf "/p/%s/t/%s" .Proj $v.Task.ID}}
+<div class="title-row">
+  <h1>{{$v.Task.ID}} · {{$v.Task.Title}}</h1>
+  <span id="state" data-live>{{template "badge" $v}}</span>
+</div>
+<section id="facts" data-live>
+  <dl class="facts">
+    <dt>Repo</dt><dd>{{$v.Task.Repo}}</dd>
+    {{with $v.Task.DependsOn}}<dt>After</dt><dd>{{join .}}{{with $v.Blockers}} <span class="muted">(waiting on {{join .}})</span>{{end}}</dd>{{end}}
+    {{with $v.State.PRURL}}<dt>PR</dt><dd><a href="{{.}}" target="_blank" rel="noopener">{{.}} ↗</a></dd>{{end}}
+    {{with $v.State.Branch}}<dt>Branch</dt><dd><code>{{.}}</code></dd>{{end}}
+    {{with $v.State.Worktree}}<dt>Worktree</dt><dd><code>{{.}}</code></dd>{{end}}
+    <dt>Rounds</dt><dd>plan v{{$v.State.PlanVersion}} · plan review declines {{$v.State.PlanRounds}} · code fix rounds {{$v.State.CodeRounds}}</dd>
+    <dt>Cost</dt><dd>{{money .Cost}} <span class="muted small">(list-price estimate, not your bill)</span></dd>
+  </dl>
+  {{with $v.Problem}}<p class="flash err">Can't schedule: {{.}}</p>{{end}}
+  {{with $v.State.Reason}}<p class="flash err">Stuck: {{.}}</p>{{end}}
+  {{with $v.Note}}<p class="flash">{{.}}</p>{{end}}
+</section>
+
+{{if isPlanGate $v}}
+<section class="gate">
+  <h2>Approve the plan?</h2>
+  <form method="post">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <label>Plan <span class="muted small">(edit it here if you like; your edits are saved either way)</span></label>
+    <textarea name="plan" rows="22" class="mono">{{.Plan}}</textarea>
+    <label>Message <span class="muted small">(what to change, if you decline)</span></label>
+    <textarea name="message" rows="3"></textarea>
+    <div class="row">
+      <button formaction="{{$base}}/approve" class="primary">Approve</button>
+      <button formaction="{{$base}}/decline">Decline &amp; rework</button>
+    </div>
+  </form>
+</section>
+{{else if isCodeGate $v}}
+<section class="gate">
+  <h2>Approve the PR?</h2>
+  <p>Review it on GitHub: <a href="{{$v.State.PRURL}}" target="_blank" rel="noopener">{{$v.State.PRURL}} ↗</a>. To ask for changes, leave normal comments on the PR, then decline here. The AI reads them.</p>
+  <form method="post">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <label>Message <span class="muted small">(optional, added to your PR comments)</span></label>
+    <textarea name="message" rows="3"></textarea>
+    <div class="row">
+      <button formaction="{{$base}}/approve" class="primary">Approve &amp; merge</button>
+      <button formaction="{{$base}}/decline">Decline &amp; fix</button>
+    </div>
+  </form>
+</section>
+{{else if isStuck $v}}
+<section class="gate">
+  <h2>What now?</h2>
+  <p class="muted">You can also fix it yourself in the worktree, then retry. Or edit the task file to re-plan.</p>
+  <form method="post">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <label>Hint for the AI <span class="muted small">(optional)</span></label>
+    <textarea name="message" rows="3"></textarea>
+    <div class="row"><button formaction="{{$base}}/retry" class="primary">Retry</button></div>
+  </form>
+</section>
+{{end}}
+
+{{if and .Plan (not (isPlanGate $v))}}
+<section>
+  <details><summary>Plan (v{{$v.State.PlanVersion}})</summary><pre class="doc">{{.Plan}}</pre></details>
+</section>
+{{end}}
+
+<section id="runs" data-live>
+  <h2>Runs</h2>
+  {{if .Runs}}
+  <table>
+    <thead><tr><th>Step</th><th>Result</th><th>Turns</th><th>Time</th><th>Cost</th><th>Started</th></tr></thead>
+    <tbody>
+    {{range .Runs}}
+    <tr><td>{{steps .Step}}</td><td>{{.Subtype}}</td><td>{{.Turns}}</td><td>{{dur .DurationMS}}</td><td>{{money .CostUSD}}</td><td>{{when .StartedAt}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="muted">No AI steps yet.</p>{{end}}
+  {{if .Logs}}
+  <p class="small">Logs: {{range .Logs}}<a href="{{$base}}/log/{{.}}">{{.}}</a> {{end}}</p>
+  {{end}}
+  {{if .Versions}}
+  <p class="small">Plan versions: {{range .Versions}}<a href="{{$base}}/plan/{{.}}" target="_blank">{{.}}</a> {{end}}</p>
+  {{end}}
+</section>
+
+<section id="events" data-live>
+  <h2>History</h2>
+  <ul class="plain small">
+  {{range .Events}}<li><span class="muted">{{when .At}}</span> {{.Kind}}: {{.Detail}}</li>{{else}}<li class="muted">Nothing yet.</li>{{end}}
+  </ul>
+</section>
+
+{{if canCancel $v}}
+<section>
+  <form method="post" action="{{$base}}/cancel" onsubmit="return confirm('Cancel {{$v.Task.ID}}? Its worktree and PR are kept.')">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <button class="danger">Cancel task</button>
+  </form>
+</section>
+{{end}}
+{{end}}
+{{template "foot" .}}{{end}}

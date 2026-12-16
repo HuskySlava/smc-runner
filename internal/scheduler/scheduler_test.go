@@ -325,3 +325,44 @@ func TestHubSharesGlobalLimit(t *testing.T) {
 		t.Fatalf("max concurrent AI steps = %d, want 2", m)
 	}
 }
+
+func TestActions(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": ""})
+	p, _ := Open(proj, sh)
+	defer p.Close()
+	settle(t, p)
+
+	// Edit the plan and decline without a message: the fix gets my edits.
+	if err := p.Decide("A", false, "", "my edited plan"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, p)
+	if fc.count("A/plan") != 2 {
+		t.Fatalf("plan should be redone after decline")
+	}
+	if err := p.Retry("A", ""); err == nil {
+		t.Fatal("retry should fail when not stuck")
+	}
+	if err := p.Decide("A", true, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, p)
+	if err := p.Cancel("A"); err != nil {
+		t.Fatal(err)
+	}
+	if got := states(t, p); got["A"] != state.Cancelled {
+		t.Fatalf("got %v", got)
+	}
+
+	// Stuck → retry with a hint.
+	s, _ := p.Store.Get("A")
+	s.State, s.StuckFrom, s.Reason = state.NeedsMe, state.CodeApproval, "x"
+	p.Store.Put(s)
+	if err := p.Retry("A", "try harder"); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = p.Store.Get("A")
+	if s.State != state.CodeApproval || !strings.Contains(s.Feedback, "try harder") {
+		t.Fatalf("retry: %+v", s)
+	}
+}

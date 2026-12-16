@@ -1,0 +1,52 @@
+{{define "project.html"}}{{template "head" .}}
+{{with .Data}}
+<div class="title-row">
+  <h1>{{.Snap.Name}}</h1>
+  <span class="muted small">{{.Snap.Dir}} · approvals: {{.Approvals}} · {{.Snap.Running}} running</span>
+  <span class="grow"></span>
+  <a href="/p/{{.Snap.Name}}/report">report</a>
+</div>
+{{with .Snap.LoadErr}}<p class="flash err">Task files: {{.}}</p>{{end}}
+
+<section id="gantt" data-live>
+  {{if .Snap.Tasks}}
+  <div class="gantt" style="--levels: {{len .Levels}}">
+    <div class="g-head g-name">task</div>
+    {{range .Levels}}<div class="g-head">{{if eq . 0}}no blockers{{else}}step {{add . 1}}{{end}}</div>{{end}}
+    {{range .Snap.Tasks}}
+      <div class="g-name"><a href="/p/{{$.Data.Snap.Name}}/t/{{.Task.ID}}"><b>{{.Task.ID}}</b> {{.Task.Title}}</a><div class="muted small">{{.Task.Repo}}{{with .DependsOn}} · after {{join .}}{{end}}</div></div>
+      {{$v := .}}
+      {{range $.Data.Levels}}
+        <div class="g-cell">{{if eq . $v.Depth}}<a class="g-bar {{class $v}}" href="/p/{{$.Data.Snap.Name}}/t/{{$v.Task.ID}}">{{if $v.Running}}<span class="dot"></span>{{end}}{{label $v}}</a>{{end}}</div>
+      {{end}}
+    {{end}}
+  </div>
+  {{else}}
+  <p class="muted">No tasks. Add .md files to <code>{{.Snap.Dir}}/.smc/tasks/</code>; they show up here within seconds.</p>
+  {{end}}
+</section>
+
+<section id="tasks" data-live>
+  <table>
+    <thead><tr><th>Task</th><th>Repo</th><th>State</th><th>PR</th><th>Note</th></tr></thead>
+    <tbody>
+    {{range .Snap.Tasks}}
+    <tr>
+      <td><a href="/p/{{$.Data.Snap.Name}}/t/{{.Task.ID}}"><b>{{.Task.ID}}</b> {{.Task.Title}}</a></td>
+      <td>{{.Task.Repo}}</td>
+      <td>{{template "badge" .}}</td>
+      <td>{{if .State.PRURL}}<a href="{{.State.PRURL}}" target="_blank" rel="noopener">#{{.State.PRNumber}} ↗</a>{{end}}</td>
+      <td class="small">{{.Problem}}{{.State.Reason}}{{if and .Note (not .Problem)}} {{.Note}}{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+</section>
+
+<section id="activity" data-live>
+  <h2>Activity</h2>
+  <pre class="log">{{range .Snap.Log}}{{.}}
+{{else}}Nothing yet.{{end}}</pre>
+</section>
+{{end}}
+{{template "foot" .}}{{end}}

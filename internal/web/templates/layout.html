@@ -1,0 +1,28 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{if .NeedsMe}}({{.NeedsMe}}) {{end}}{{.Title}}</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">smc</a>
+  {{range .Crumbs}}<span class="sep">/</span>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}<span>{{.Name}}</span>{{end}}{{end}}
+  <span class="grow"></span>
+  <span id="needs-count" data-live><a href="/" class="inbox-link {{if .NeedsMe}}hot{{end}}">{{if .NeedsMe}}{{.NeedsMe}} need{{if eq .NeedsMe 1}}s{{end}} you{{else}}nothing needs you{{end}}</a></span>
+</header>
+<main>
+{{if .Flash}}<p class="flash">{{.Flash}}</p>{{end}}
+{{if .Error}}<p class="flash err">{{.Error}}</p>{{end}}
+{{end}}
+
+{{define "foot"}}
+</main>
+</body>
+</html>
+{{end}}
+
+{{define "badge"}}<span class="badge {{class .}}">{{if .Running}}<span class="dot"></span>{{end}}{{label .}}</span>{{end}}

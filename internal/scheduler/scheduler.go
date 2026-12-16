@@ -36,6 +36,8 @@ type Project struct {
 	loadErr  error
 	problems map[string]string // task id → why it can't be scheduled
 	running  map[string]bool
+	cancels  map[string]context.CancelFunc
+	stopped  chan struct{} // closed and replaced whenever a task stops
 	log      *ring
 	wake     chan struct{}
 	wg       sync.WaitGroup
@@ -90,6 +92,8 @@ func Open(dir string, sh Shared) (*Project, error) {
 		Cfg:     cfg,
 		Store:   st,
 		running: map[string]bool{},
+		cancels: map[string]context.CancelFunc{},
+		stopped: make(chan struct{}),
 		log:     newRing(300),
 		wake:    make(chan struct{}, 1),
 	}
@@ -229,19 +233,24 @@ func (p *Project) blockersPass(t *task.Task, ok func(*state.Task) bool) bool {
 }
 
 func (p *Project) start(ctx context.Context, t *task.Task) {
+	ctx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
 	p.running[t.ID] = true
+	p.cancels[t.ID] = cancel
 	p.mu.Unlock()
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		s, err := p.Engine.Advance(ctx, t)
+		_, err := p.Engine.Advance(ctx, t)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			p.log.add(fmt.Sprintf("%s: error: %v", t.ID, err))
 		}
-		_ = s
+		cancel()
 		p.mu.Lock()
 		delete(p.running, t.ID)
+		delete(p.cancels, t.ID)
+		close(p.stopped)
+		p.stopped = make(chan struct{})
 		p.mu.Unlock()
 		p.Wake() // dependents may be able to move now
 	}()

@@ -1,0 +1,109 @@
+package web
+
+import (
+	"fmt"
+	"html/template"
+	"strings"
+	"time"
+
+	"smc-runner/internal/scheduler"
+	"smc-runner/internal/state"
+)
+
+var labels = map[string]string{
+	state.New:          "not started",
+	state.Planning:     "planning",
+	state.PlanReview:   "AI reviews plan",
+	state.PlanApproval: "plan needs you",
+	state.PlanApproved: "plan approved · waits for blockers",
+	state.Coding:       "coding",
+	state.Checks:       "tests & lint",
+	state.CodeReview:   "AI reviews code",
+	state.CodeApproval: "PR needs you",
+	state.Merging:      "merging",
+	state.Done:         "merged",
+	state.NeedsMe:      "stuck · needs you",
+	state.Cancelled:    "cancelled",
+}
+
+var funcs = template.FuncMap{
+	"label": func(v scheduler.TaskView) string {
+		if v.Problem != "" {
+			return "can't schedule"
+		}
+		l := labels[v.State.State]
+		if l == "" {
+			l = v.State.State
+		}
+		if v.Decision {
+			l += " · decided, picking up"
+		} else if (v.State.State == state.PlanApproval || v.State.State == state.CodeApproval) && !v.NeedsMe {
+			l = strings.Replace(l, "needs you", "auto-approving", 1)
+		}
+		if v.State.State == state.New && len(v.Blockers) > 0 {
+			l = "waits for blocker plans"
+		}
+		return l
+	},
+	// class is the colour family for a task.
+	"class": func(v scheduler.TaskView) string {
+		switch {
+		case v.Problem != "" || v.State.State == state.NeedsMe:
+			return "bad"
+		case v.NeedsMe:
+			return "you"
+		case v.Running:
+			return "run"
+		case v.State.State == state.Done:
+			return "ok"
+		case v.State.State == state.Cancelled:
+			return "off"
+		}
+		return "idle"
+	},
+	"isPlanGate": func(v scheduler.TaskView) bool { return v.State.State == state.PlanApproval && !v.Decision },
+	"isCodeGate": func(v scheduler.TaskView) bool { return v.State.State == state.CodeApproval && !v.Decision },
+	"isStuck":    func(v scheduler.TaskView) bool { return v.State.State == state.NeedsMe },
+	"canCancel": func(v scheduler.TaskView) bool {
+		return v.State.State != state.Done && v.State.State != state.Cancelled
+	},
+	"pct": func(f float64) string { return fmt.Sprintf("%.0f%%", f*100) },
+	"pctNum": func(f float64) string {
+		if f > 1 {
+			f = 1
+		}
+		return fmt.Sprintf("%.0f", f*100)
+	},
+	"money": func(f float64) string { return fmt.Sprintf("$%.2f", f) },
+	"dur": func(d any) string {
+		switch v := d.(type) {
+		case time.Duration:
+			return v.Round(time.Second).String()
+		case int64:
+			return (time.Duration(v) * time.Millisecond).Round(time.Second).String()
+		}
+		return ""
+	},
+	"when": func(t time.Time) string {
+		if t.IsZero() {
+			return "—"
+		}
+		if time.Since(t) < 24*time.Hour && t.Day() == time.Now().Day() {
+			return t.Local().Format("15:04")
+		}
+		return t.Local().Format("Jan 2 15:04")
+	},
+	"ago": func(t time.Time) string {
+		if t.IsZero() {
+			return "never"
+		}
+		d := time.Since(t).Round(time.Second)
+		if d < time.Minute {
+			return "just now"
+		}
+		return d.Round(time.Minute).String() + " ago"
+	},
+	"join":  func(s []string) string { return strings.Join(s, ", ") },
+	"add":   func(a, b int) int { return a + b },
+	"steps": func(s string) string { return strings.ReplaceAll(s, "_", " ") },
+}
