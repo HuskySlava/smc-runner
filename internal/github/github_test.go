@@ -49,12 +49,12 @@ func fakeGH(t *testing.T, reply string) (GH, string) {
 
 func TestCreateDraftPRAndComment(t *testing.T) {
 	g, rec := fakeGH(t, "https://github.com/me/repo/pull/9")
-	n, url, err := g.CreateDraftPR(t.TempDir(), "main", "smc/SA-1", "SA-1 - CLI", "the plan")
-	if err != nil || n != 9 || !strings.HasSuffix(url, "/pull/9") {
+	n, url, draft, err := g.CreateDraftPR(t.TempDir(), "main", "smc/SA-1", "SA-1 - CLI", "the plan")
+	if err != nil || n != 9 || !draft || !strings.HasSuffix(url, "/pull/9") {
 		t.Fatalf("got %d %q %v", n, url, err)
 	}
 	b, _ := os.ReadFile(rec)
-	if !strings.Contains(string(b), "pr create --draft --base main --head smc/SA-1") || !strings.Contains(string(b), "the plan") {
+	if !strings.Contains(string(b), "pr create --base main --head smc/SA-1 --title SA-1 - CLI --body-file - --draft") || !strings.Contains(string(b), "the plan") {
 		t.Fatalf("bad call: %s", b)
 	}
 

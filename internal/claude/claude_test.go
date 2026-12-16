@@ -29,7 +29,7 @@ func TestArgs(t *testing.T) {
 		Resume:           "s-1",
 	}
 	got := strings.Join(s.Args(), " ")
-	want := `-p --output-format stream-json --verbose --permission-mode dontAsk --model haiku --tools Read,Grep --append-system-prompt-file p.md --max-turns 5 --max-budget-usd 0.5 --json-schema {"type":"object"} --resume s-1 --strict-mcp-config -- do it`
+	want := `-p --output-format stream-json --verbose --permission-mode dontAsk --permission-prompts none --model haiku --tools Read,Grep --append-system-prompt-file p.md --max-turns 5 --max-budget-usd 0.5 --json-schema {"type":"object"} --resume s-1 --strict-mcp-config -- do it`
 	if got != want {
 		t.Fatalf("args\n got: %s\nwant: %s", got, want)
 	}

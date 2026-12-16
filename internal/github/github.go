@@ -28,7 +28,9 @@ type Comment struct {
 // Host is what the pipeline needs from a code host. Bitbucket can implement
 // it later.
 type Host interface {
-	CreateDraftPR(dir, base, branch, title, body string) (number int, url string, err error)
+	// CreateDraftPR opens a draft PR, or a normal one where drafts are not
+	// available (free private repos); draft says which.
+	CreateDraftPR(dir, base, branch, title, body string) (number int, url string, draft bool, err error)
 	Comment(dir string, number int, body string) error
 	MarkReady(dir string, number int) error
 	HumanComments(dir string, number int, since time.Time) ([]Comment, error)
@@ -60,14 +62,20 @@ func (g GH) run(dir, stdin string, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
-func (g GH) CreateDraftPR(dir, base, branch, title, body string) (int, string, error) {
-	out, err := g.run(dir, body, "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title, "--body-file", "-")
+func (g GH) CreateDraftPR(dir, base, branch, title, body string) (int, string, bool, error) {
+	args := []string{"pr", "create", "--base", base, "--head", branch, "--title", title, "--body-file", "-"}
+	draft := true
+	out, err := g.run(dir, body, append(args, "--draft")...)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "draft") {
+		draft = false
+		out, err = g.run(dir, body, args...)
+	}
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
 	url := lastLine(out)
 	n, err := prNumber(url)
-	return n, url, err
+	return n, url, draft, err
 }
 
 func (g GH) Comment(dir string, number int, body string) error {

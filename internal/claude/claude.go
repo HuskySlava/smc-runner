@@ -30,6 +30,7 @@ type Step struct {
 	AllowedTools     []string // tools that run without a permission prompt
 	DisallowedTools  []string
 	PermissionMode   string // default "dontAsk"
+	SystemPrompt     string // appended to the default system prompt
 	SystemPromptFile string // appended to the default system prompt
 	MaxTurns         int
 	MaxBudgetUSD     float64
@@ -46,7 +47,8 @@ func (s Step) Args() []string {
 	if mode == "" {
 		mode = "dontAsk"
 	}
-	a = append(a, "--permission-mode", mode)
+	// Nobody can answer a prompt in an unattended run: deny instead of hang.
+	a = append(a, "--permission-mode", mode, "--permission-prompts", "none")
 	if s.Model != "" {
 		a = append(a, "--model", s.Model)
 	}
@@ -58,6 +60,9 @@ func (s Step) Args() []string {
 	}
 	if len(s.DisallowedTools) > 0 {
 		a = append(a, "--disallowedTools", strings.Join(s.DisallowedTools, ","))
+	}
+	if s.SystemPrompt != "" {
+		a = append(a, "--append-system-prompt", s.SystemPrompt)
 	}
 	if s.SystemPromptFile != "" {
 		a = append(a, "--append-system-prompt-file", s.SystemPromptFile)
