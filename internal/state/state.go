@@ -90,6 +90,13 @@ type Run struct {
 	StartedAt    time.Time
 }
 
+// Event is something that happened to a task.
+type Event struct {
+	At     time.Time
+	Kind   string
+	Detail string
+}
+
 // Decision is my answer at a gate.
 type Decision struct {
 	TaskID  string
@@ -217,6 +224,33 @@ func (s *Store) Decide(d Decision) error {
 		ON CONFLICT(task_id, gate) DO UPDATE SET approve = excluded.approve, message = excluded.message, at = excluded.at`,
 		d.TaskID, d.Gate, d.Approve, d.Message, now())
 	return err
+}
+
+// HasDecision reports whether a decision waits at the gate, without taking it.
+func (s *Store) HasDecision(taskID, gate string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM decisions WHERE task_id = ? AND gate = ?`, taskID, gate).Scan(&n)
+	return n > 0, err
+}
+
+// Events returns the task's latest events, newest first.
+func (s *Store) Events(taskID string, limit int) ([]Event, error) {
+	rows, err := s.db.Query(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var e Event
+		var at string
+		if err := rows.Scan(&at, &e.Kind, &e.Detail); err != nil {
+			return nil, err
+		}
+		e.At, _ = time.Parse(time.RFC3339Nano, at)
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // TakeDecision returns and deletes my decision at a gate, if there is one.

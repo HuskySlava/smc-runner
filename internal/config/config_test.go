@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +51,25 @@ func TestLoadGlobalMissing(t *testing.T) {
 	g, err := LoadGlobal(filepath.Join(t.TempDir(), "nope.yaml"))
 	if err != nil || g.Claude.Bin != "claude" || g.Limits.UsagePauseAt != 0.6 || g.Limits.MaxParallel != 3 {
 		t.Fatalf("got %+v %v", g, err)
+	}
+}
+
+func TestAddProject(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "config.yaml")
+	if err := AddProject(path, "/a"); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(path, []byte("# my settings\nclaude:\n  bin: claude # keep me\nprojects:\n  - /a\n"), 0o644)
+	if err := AddProject(path, "/b"); err != nil {
+		t.Fatal(err)
+	}
+	AddProject(path, "/b") // no duplicates
+	g, err := LoadGlobal(path)
+	if err != nil || len(g.Projects) != 2 || g.Projects[1] != "/b" {
+		t.Fatalf("got %+v %v", g, err)
+	}
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), "# keep me") {
+		t.Fatalf("comments lost:\n%s", b)
 	}
 }

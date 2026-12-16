@@ -47,6 +47,9 @@ func TestDecisions(t *testing.T) {
 	}
 	s.Decide(Decision{TaskID: "SA-1", Gate: PlanApproval, Approve: false, Message: "first"})
 	s.Decide(Decision{TaskID: "SA-1", Gate: PlanApproval, Approve: false, Message: "second"})
+	if ok, _ := s.HasDecision("SA-1", PlanApproval); !ok {
+		t.Fatalf("decision should be there")
+	}
 	d, err := s.TakeDecision("SA-1", PlanApproval)
 	if err != nil || d == nil || d.Approve || d.Message != "second" {
 		t.Fatalf("got %+v %v", d, err)
@@ -66,7 +69,10 @@ func TestRunsAndEvents(t *testing.T) {
 	if err != nil || len(runs) != 1 || runs[0].Turns != 3 || !runs[0].StartedAt.Equal(start) {
 		t.Fatalf("got %+v %v", runs, err)
 	}
-	if err := s.Event("SA-1", "state", "plan_review"); err != nil {
-		t.Fatal(err)
+	s.Event("SA-1", "state", "plan_review")
+	s.Event("SA-1", "state", "plan_approval")
+	ev, err := s.Events("SA-1", 10)
+	if err != nil || len(ev) != 2 || ev[0].Detail != "plan_approval" || ev[0].At.IsZero() {
+		t.Fatalf("events: %+v %v", ev, err)
 	}
 }

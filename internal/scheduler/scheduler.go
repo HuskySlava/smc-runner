@@ -1,0 +1,448 @@
+// Package scheduler runs a project's gantt: it re-reads the task files, starts
+// every task that can move, and resets plans that went stale. A Hub runs many
+// projects in one process with shared limits.
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"smc-runner/internal/config"
+	"smc-runner/internal/github"
+	"smc-runner/internal/pipeline"
+	"smc-runner/internal/state"
+	"smc-runner/internal/task"
+)
+
+const tick = 2 * time.Second
+
+// Project is one project folder and its scheduler.
+type Project struct {
+	Name   string
+	Cfg    *config.Project
+	Store  *state.Store
+	Engine *pipeline.Engine
+
+	mu       sync.Mutex
+	tasks    []*task.Task
+	byID     map[string]*task.Task
+	loadErr  error
+	problems map[string]string // task id → why it can't be scheduled
+	running  map[string]bool
+	log      *ring
+	wake     chan struct{}
+	wg       sync.WaitGroup
+}
+
+// TaskView is a task as the UI sees it.
+type TaskView struct {
+	Task      *task.Task
+	State     *state.Task
+	Running   bool
+	Problem   string // can't be scheduled
+	Note      string // informational
+	Decision  bool   // my decision is recorded, not yet picked up
+	NeedsMe   bool   // waiting for me: a gate, stuck, or a problem
+	Blockers  []string
+	Depth     int // longest dependency chain above it, for the gantt
+	DependsOn []string
+}
+
+// Snapshot is a consistent view of the project.
+type Snapshot struct {
+	Name    string
+	Dir     string
+	Tasks   []TaskView
+	LoadErr string
+	Log     []string
+	Running int
+}
+
+// Shared is what every project's engine shares.
+type Shared struct {
+	Claude pipeline.Claude
+	Host   github.Host
+	Usage  *pipeline.Usage
+	Slots  []pipeline.Limiter // global limit(s)
+	Out    io.Writer          // progress lines, prefixed with the project name
+	Sleep  func(ctx context.Context, d time.Duration) error
+}
+
+// Open loads a project folder and wires its engine.
+func Open(dir string, sh Shared) (*Project, error) {
+	cfg, err := config.LoadProject(dir)
+	if err != nil {
+		return nil, err
+	}
+	st, err := state.Open(filepath.Join(config.SMCDir(cfg.Dir), "state.db"))
+	if err != nil {
+		return nil, err
+	}
+	p := &Project{
+		Name:    filepath.Base(cfg.Dir),
+		Cfg:     cfg,
+		Store:   st,
+		running: map[string]bool{},
+		log:     newRing(300),
+		wake:    make(chan struct{}, 1),
+	}
+	e := &pipeline.Engine{
+		Proj: cfg, Store: st, Claude: sh.Claude, Host: sh.Host, Usage: sh.Usage,
+		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep,
+	}
+	if cfg.MaxParallel > 0 {
+		e.Slots = append(e.Slots, pipeline.NewLimiter(cfg.MaxParallel))
+	}
+	out := sh.Out
+	e.Out = writerFunc(func(b []byte) (int, error) {
+		for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+			p.log.add(line)
+			if out != nil {
+				fmt.Fprintf(out, "[%s] %s\n", p.Name, line)
+			}
+		}
+		return len(b), nil
+	})
+	p.Engine = e
+	p.reload()
+	return p, nil
+}
+
+// Close closes the store. Call after Run returns.
+func (p *Project) Close() error { return p.Store.Close() }
+
+// Dir is the project folder.
+func (p *Project) Dir() string { return p.Cfg.Dir }
+
+func (p *Project) lookup(id string) *task.Task {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.byID[id]
+}
+
+// Task returns the task with id, or nil.
+func (p *Project) Task(id string) *task.Task { return p.lookup(id) }
+
+// Wake makes the scheduler look again now (after a decision, say).
+func (p *Project) Wake() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run schedules until ctx is done, then waits for running tasks to stop.
+func (p *Project) Run(ctx context.Context) {
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		p.Tick(ctx)
+		select {
+		case <-ctx.Done():
+			p.wg.Wait()
+			return
+		case <-t.C:
+		case <-p.wake:
+		}
+	}
+}
+
+// Tick does one scheduling pass.
+func (p *Project) Tick(ctx context.Context) {
+	p.reload()
+	p.mu.Lock()
+	tasks := p.tasks
+	p.mu.Unlock()
+
+	for _, t := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		p.mu.Lock()
+		skip := p.running[t.ID] || p.problems[t.ID] != ""
+		p.mu.Unlock()
+		if skip {
+			continue
+		}
+		s, err := p.Store.Get(t.ID)
+		if err != nil {
+			p.log.add("error: " + err.Error())
+			continue
+		}
+		why, err := pipeline.Stale(p.Store, t, s)
+		if err != nil {
+			p.log.add("error: " + err.Error())
+			continue
+		}
+		if why != "" {
+			p.Engine.Out.Write([]byte(fmt.Sprintf("%s %s: plan is stale (%s); re-planning\n", time.Now().Format("15:04:05"), t.ID, why)))
+			if err := pipeline.Replan(p.Store, s, why); err != nil {
+				p.log.add("error: " + err.Error())
+				continue
+			}
+		}
+		if !p.runnable(t, s) {
+			continue
+		}
+		p.start(ctx, t)
+	}
+}
+
+func (p *Project) runnable(t *task.Task, s *state.Task) bool {
+	gate := func(mode string) bool {
+		if mode == "auto" {
+			return true
+		}
+		ok, _ := p.Store.HasDecision(t.ID, s.State)
+		return ok
+	}
+	switch s.State {
+	case state.Done, state.Cancelled, state.NeedsMe:
+		return false
+	case state.PlanApproval:
+		return gate(p.Cfg.Approvals.Plan)
+	case state.CodeApproval:
+		return gate(p.Cfg.Approvals.Code)
+	case state.New:
+		return p.blockersPass(t, (*state.Task).PlanIsApproved)
+	case state.PlanApproved:
+		return p.blockersPass(t, func(b *state.Task) bool { return b.State == state.Done })
+	}
+	return true // mid-pipeline: continue (also after a restart)
+}
+
+func (p *Project) blockersPass(t *task.Task, ok func(*state.Task) bool) bool {
+	for _, id := range t.DependsOn {
+		b, err := p.Store.Get(id)
+		if err != nil || !ok(b) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Project) start(ctx context.Context, t *task.Task) {
+	p.mu.Lock()
+	p.running[t.ID] = true
+	p.mu.Unlock()
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		s, err := p.Engine.Advance(ctx, t)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			p.log.add(fmt.Sprintf("%s: error: %v", t.ID, err))
+		}
+		_ = s
+		p.mu.Lock()
+		delete(p.running, t.ID)
+		p.mu.Unlock()
+		p.Wake() // dependents may be able to move now
+	}()
+}
+
+// reload re-reads the task files and checks the graph.
+func (p *Project) reload() {
+	tasks, err := task.LoadDir(filepath.Join(config.SMCDir(p.Cfg.Dir), "tasks"))
+	byID := map[string]*task.Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	problems := map[string]string{}
+	for _, t := range tasks {
+		if _, ok := p.Cfg.Repos[t.Repo]; !ok {
+			problems[t.ID] = fmt.Sprintf("repo %q is not in project.yaml", t.Repo)
+			continue
+		}
+		for _, d := range t.DependsOn {
+			if byID[d] == nil {
+				problems[t.ID] = "depends on unknown task " + d
+			}
+		}
+	}
+	for id, cycle := range cycles(tasks) {
+		problems[id] = "dependency cycle: " + cycle
+	}
+	p.mu.Lock()
+	p.tasks, p.byID, p.loadErr, p.problems = tasks, byID, err, problems
+	p.mu.Unlock()
+}
+
+// cycles maps every task on a dependency cycle to a description of it.
+func cycles(tasks []*task.Task) map[string]string {
+	byID := map[string]*task.Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	out := map[string]string{}
+	color := map[string]int{} // 0 new, 1 on stack, 2 done
+	var stack []string
+	var visit func(id string)
+	visit = func(id string) {
+		color[id] = 1
+		stack = append(stack, id)
+		if t := byID[id]; t != nil {
+			for _, d := range t.DependsOn {
+				switch color[d] {
+				case 0:
+					if byID[d] != nil {
+						visit(d)
+					}
+				case 1:
+					i := len(stack) - 1
+					for stack[i] != d {
+						i--
+					}
+					desc := strings.Join(append(append([]string(nil), stack[i:]...), d), " → ")
+					for _, c := range stack[i:] {
+						out[c] = desc
+					}
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		color[id] = 2
+	}
+	for _, t := range tasks {
+		if color[t.ID] == 0 {
+			visit(t.ID)
+		}
+	}
+	return out
+}
+
+// Snapshot returns the project for the UI.
+func (p *Project) Snapshot() Snapshot {
+	p.mu.Lock()
+	tasks, loadErr, problems := p.tasks, p.loadErr, p.problems
+	running := map[string]bool{}
+	for k, v := range p.running {
+		running[k] = v
+	}
+	p.mu.Unlock()
+
+	snap := Snapshot{Name: p.Name, Dir: p.Cfg.Dir, Log: p.log.lines()}
+	if loadErr != nil {
+		snap.LoadErr = loadErr.Error()
+	}
+	depth := depths(tasks)
+	for _, t := range tasks {
+		s, err := p.Store.Get(t.ID)
+		if err != nil {
+			s = &state.Task{ID: t.ID, State: "error: " + err.Error()}
+		}
+		v := TaskView{Task: t, State: s, Running: running[t.ID], Problem: problems[t.ID], Depth: depth[t.ID], DependsOn: t.DependsOn}
+		if v.Running {
+			snap.Running++
+		}
+		switch s.State {
+		case state.PlanApproval, state.CodeApproval:
+			v.Decision, _ = p.Store.HasDecision(t.ID, s.State)
+			mode := p.Cfg.Approvals.Plan
+			if s.State == state.CodeApproval {
+				mode = p.Cfg.Approvals.Code
+			}
+			v.NeedsMe = !v.Decision && mode != "auto"
+		case state.NeedsMe:
+			v.NeedsMe = true
+		}
+		if v.Problem != "" {
+			v.NeedsMe = true
+		}
+		for _, id := range t.DependsOn {
+			if b, err := p.Store.Get(id); err == nil && b.State != state.Done {
+				v.Blockers = append(v.Blockers, id)
+				if b.State == state.Cancelled {
+					v.Note = "blocked by cancelled " + id
+					v.NeedsMe = true
+				}
+			}
+		}
+		if pipeline.ChangedLate(t, s) {
+			v.Note = "task file changed after coding started; change not applied"
+		}
+		snap.Tasks = append(snap.Tasks, v)
+	}
+	return snap
+}
+
+// depths gives each task the length of its longest dependency chain.
+func depths(tasks []*task.Task) map[string]int {
+	byID := map[string]*task.Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	memo := map[string]int{}
+	var depth func(id string, seen map[string]bool) int
+	depth = func(id string, seen map[string]bool) int {
+		if d, ok := memo[id]; ok {
+			return d
+		}
+		t := byID[id]
+		if t == nil || seen[id] {
+			return 0
+		}
+		seen[id] = true
+		best := 0
+		for _, dep := range t.DependsOn {
+			if byID[dep] != nil {
+				if d := depth(dep, seen) + 1; d > best {
+					best = d
+				}
+			}
+		}
+		delete(seen, id)
+		memo[id] = best
+		return best
+	}
+	out := map[string]int{}
+	for _, t := range tasks {
+		out[t.ID] = depth(t.ID, map[string]bool{})
+	}
+	return out
+}
+
+// SortByDepth orders views for the gantt: by depth, then id.
+func SortByDepth(v []TaskView) {
+	sort.SliceStable(v, func(i, j int) bool {
+		if v[i].Depth != v[j].Depth {
+			return v[i].Depth < v[j].Depth
+		}
+		return v[i].Task.ID < v[j].Task.ID
+	})
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+type ring struct {
+	mu   sync.Mutex
+	buf  []string
+	size int
+}
+
+func newRing(n int) *ring { return &ring{size: n} }
+
+func (r *ring) add(s string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf = append(r.buf, s)
+	if len(r.buf) > r.size {
+		r.buf = r.buf[len(r.buf)-r.size:]
+	}
+}
+
+func (r *ring) lines() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.buf...)
+}
+
+var _ io.Writer = writerFunc(nil)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"smc-runner/internal/config"
 	"smc-runner/internal/github"
 	"smc-runner/internal/pipeline"
+	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
 )
@@ -28,7 +30,9 @@ const usage = `smc - run coding tasks through Claude Code
   smc init    <project-dir>             create <project-dir>/.smc with a sample config
   smc status  <project-dir>             list tasks and their state
   smc show    <project-dir> <task-id>   one task: state, PR, plan, runs
-  smc run     <project-dir> <task-id>   run a task; waits at approvals
+  smc run     <project-dir> [task-id]   run the whole gantt (or one task); waits at approvals
+  smc serve   [-addr host:port]         run every project in the global config, with the web page
+  smc add     <project-dir>             add a project to the global config
   smc approve <project-dir> <task-id>   approve the plan or the PR it waits on
   smc decline [-m msg] <project-dir> <task-id>
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
@@ -46,6 +50,7 @@ func main() {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	msg := fs.String("m", "", "message (decline) or hint (retry)")
 	cfgPath := fs.String("config", config.GlobalPath(), "global config file")
+	addr := fs.String("addr", "127.0.0.1:7777", "web page address (serve)")
 	fs.Parse(args)
 	args = fs.Args()
 
@@ -58,7 +63,29 @@ func main() {
 	case "show":
 		err = need(args, 2, func() error { return show(args[0], args[1]) })
 	case "run":
-		err = need(args, 2, func() error { return run(*cfgPath, args[0], args[1]) })
+		switch len(args) {
+		case 1:
+			err = runProject(*cfgPath, args[0])
+		default:
+			err = need(args, 2, func() error { return run(*cfgPath, args[0], args[1]) })
+		}
+	case "serve":
+		err = need(args, 0, func() error { return serve(*cfgPath, *addr) })
+	case "add":
+		err = need(args, 1, func() error {
+			abs, err := filepath.Abs(args[0])
+			if err != nil {
+				return err
+			}
+			if _, err := config.LoadProject(abs); err != nil {
+				return err
+			}
+			if err := config.AddProject(*cfgPath, abs); err != nil {
+				return err
+			}
+			fmt.Printf("added %s to %s\n", abs, *cfgPath)
+			return nil
+		})
 	case "approve":
 		err = need(args, 2, func() error { return decide(args[0], args[1], true, "") })
 	case "decline":
@@ -97,7 +124,7 @@ func openProject(dir string) (*project, error) {
 	}
 	tasks, err := task.LoadDir(filepath.Join(config.SMCDir(cfg.Dir), "tasks"))
 	if err != nil {
-		return nil, err
+		fmt.Fprintln(os.Stderr, "warning:", err)
 	}
 	st, err := state.Open(filepath.Join(config.SMCDir(cfg.Dir), "state.db"))
 	if err != nil {
@@ -115,31 +142,37 @@ func (p *project) task(id string) (*task.Task, error) {
 	return nil, fmt.Errorf("no task %s in %s", id, filepath.Join(config.SMCDir(p.cfg.Dir), "tasks"))
 }
 
+// shared builds the engine settings every project shares.
+func shared(g *config.Global, out io.Writer) scheduler.Shared {
+	return scheduler.Shared{
+		Claude: claude.Runner{Bin: g.Claude.Bin, Env: g.Claude.Env},
+		Host:   github.GH{},
+		Usage:  &pipeline.Usage{PauseAt: g.Limits.UsagePauseAt},
+		Slots:  []pipeline.Limiter{pipeline.NewLimiter(g.Limits.MaxParallel)},
+		Out:    out,
+	}
+}
+
 func run(cfgPath, dir, id string) error {
 	g, err := config.LoadGlobal(cfgPath)
 	if err != nil {
 		return err
 	}
-	p, err := openProject(dir)
+	sp, err := scheduler.Open(dir, shared(g, nil))
 	if err != nil {
 		return err
 	}
-	defer p.store.Close()
-	t, err := p.task(id)
-	if err != nil {
-		return err
+	defer sp.Close()
+	sp.Engine.Out = os.Stdout
+	t := sp.Task(id)
+	if t == nil {
+		return fmt.Errorf("no task %s in %s", id, filepath.Join(config.SMCDir(sp.Dir()), "tasks"))
 	}
+	p := &project{cfg: sp.Cfg, store: sp.Store}
+	e := sp.Engine
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	e := &pipeline.Engine{
-		Proj:         p.cfg,
-		Store:        p.store,
-		Claude:       claude.Runner{Bin: g.Claude.Bin, Env: g.Claude.Env},
-		Host:         github.GH{},
-		Out:          os.Stdout,
-		UsagePauseAt: g.Limits.UsagePauseAt,
-	}
 	told := ""
 	for {
 		s, err := e.Advance(ctx, t)
@@ -160,6 +193,17 @@ func run(cfgPath, dir, id string) error {
 		case state.Cancelled:
 			fmt.Printf("%s is cancelled\n", id)
 			return nil
+		case state.New, state.PlanApproved:
+			if told != s.State {
+				told = s.State
+				fmt.Printf("%s waits for its blockers %v (run the whole project to move them)\n", id, t.DependsOn)
+			}
+			select {
+			case <-ctx.Done():
+				fmt.Println("\nstopped; run again to continue")
+				return nil
+			case <-time.After(5 * time.Second):
+			}
 		case state.PlanApproval, state.CodeApproval:
 			// The same gate can come back after a decline: key it by round too.
 			if gate := fmt.Sprintf("%s/%d/%d", s.State, s.PlanVersion, s.ReadyAt.UnixNano()); told != gate {
@@ -179,6 +223,52 @@ func run(cfgPath, dir, id string) error {
 			}
 		}
 	}
+}
+
+// runProject runs the whole gantt of one project until Ctrl-C.
+func runProject(cfgPath, dir string) error {
+	g, err := config.LoadGlobal(cfgPath)
+	if err != nil {
+		return err
+	}
+	p, err := scheduler.Open(dir, shared(g, os.Stdout))
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		last := ""
+		for ctx.Err() == nil {
+			var lines []string
+			for _, v := range p.Snapshot().Tasks {
+				if v.NeedsMe {
+					why := v.State.State
+					if v.Problem != "" {
+						why = v.Problem
+					} else if v.State.Reason != "" {
+						why += ": " + v.State.Reason
+					}
+					lines = append(lines, fmt.Sprintf("  %s: %s", v.Task.ID, why))
+				}
+			}
+			if cur := strings.Join(lines, "\n"); cur != last {
+				last = cur
+				if cur != "" {
+					fmt.Printf("\n-- needs you --\n%s\n   (smc approve | decline | retry %s <task>)\n\n", cur, dir)
+				}
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}()
+	fmt.Printf("running %s (Ctrl-C to stop)\n", p.Name)
+	p.Run(ctx)
+	fmt.Println("stopped; run again to continue")
+	return nil
 }
 
 func decide(dir, id string, ok bool, msg string) error {
@@ -352,4 +442,8 @@ func initProject(dir string) error {
 	}
 	fmt.Printf("created %s\nedit project.yaml, then add task files to %s\n", smc, filepath.Join(smc, "tasks"))
 	return nil
+}
+
+func serve(cfgPath, addr string) error {
+	return fmt.Errorf("serve: not built yet")
 }

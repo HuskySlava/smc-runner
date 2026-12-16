@@ -8,7 +8,30 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 )
+
+// Worktrees of one repo share its .git: fetch, worktree add/remove and push
+// all write there and fail on each other's lock files. They run one at a
+// time per repo (per process).
+var (
+	repoLocks  sync.Map // common git dir → *sync.Mutex
+	commonDirs sync.Map // dir → common git dir
+)
+
+func lockRepo(dir string) (unlock func(), err error) {
+	key, ok := commonDirs.Load(dir)
+	if !ok {
+		out, err := Run(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return nil, err
+		}
+		key, _ = commonDirs.LoadOrStore(dir, out)
+	}
+	m, _ := repoLocks.LoadOrStore(key, &sync.Mutex{})
+	m.(*sync.Mutex).Lock()
+	return m.(*sync.Mutex).Unlock, nil
+}
 
 // Run runs git in dir and returns trimmed stdout.
 func Run(dir string, args ...string) (string, error) {
@@ -24,13 +47,23 @@ func Run(dir string, args ...string) (string, error) {
 
 // Fetch updates origin refs.
 func Fetch(repo string) error {
-	_, err := Run(repo, "fetch", "--prune", "origin")
+	unlock, err := lockRepo(repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = Run(repo, "fetch", "--prune", "origin")
 	return err
 }
 
 // AddWorktree creates path on a new branch from origin/base. If the worktree
 // already exists (restart), it is reused.
 func AddWorktree(repo, path, branch, base string) error {
+	unlock, err := lockRepo(repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := os.Stat(path); err == nil {
 		if _, err := Run(path, "rev-parse", "--is-inside-work-tree"); err == nil {
 			return nil
@@ -41,12 +74,17 @@ func AddWorktree(repo, path, branch, base string) error {
 		_, err := Run(repo, "worktree", "add", path, branch)
 		return err
 	}
-	_, err := Run(repo, "worktree", "add", "-b", branch, path, "origin/"+base)
+	_, err = Run(repo, "worktree", "add", "--no-track", "-b", branch, path, "origin/"+base)
 	return err
 }
 
 // RemoveWorktree deletes the worktree and its local branch.
 func RemoveWorktree(repo, path, branch string) error {
+	unlock, err := lockRepo(repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := os.Stat(path); err == nil {
 		if _, err := Run(repo, "worktree", "remove", "--force", path); err != nil {
 			return err
@@ -72,15 +110,26 @@ func CommitAll(dir, msg string) (bool, error) {
 	return err == nil, err
 }
 
-// Push pushes the branch to origin and sets upstream.
+// Push pushes the branch to origin (no upstream config: that would write
+// the shared .git/config).
 func Push(dir, branch string) error {
-	_, err := Run(dir, "push", "-q", "-u", "origin", branch)
+	unlock, err := lockRepo(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = Run(dir, "push", "-q", "origin", branch)
 	return err
 }
 
 // DeleteRemoteBranch removes the branch on origin; missing is fine.
 func DeleteRemoteBranch(repo, branch string) error {
-	_, err := Run(repo, "push", "-q", "origin", "--delete", branch)
+	unlock, err := lockRepo(repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = Run(repo, "push", "-q", "origin", "--delete", branch)
 	if err != nil && strings.Contains(err.Error(), "remote ref does not exist") {
 		return nil
 	}
