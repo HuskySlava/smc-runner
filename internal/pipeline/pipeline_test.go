@@ -76,7 +76,9 @@ func (h *fakeHost) MarkReady(string, int) error { h.readied++; return nil }
 func (h *fakeHost) HumanComments(string, int, time.Time) ([]github.Comment, error) {
 	return h.human, nil
 }
-func (h *fakeHost) Mergeable(string, int) (bool, string, error) { return true, "OPEN/MERGEABLE/CLEAN", nil }
+func (h *fakeHost) Mergeable(string, int) (bool, string, error) {
+	return true, "OPEN/MERGEABLE/CLEAN", nil
+}
 func (h *fakeHost) SquashMerge(_ string, _ int, subject, _ string) error {
 	h.merged++
 	h.subject = subject
@@ -138,8 +140,10 @@ func newEnv(t *testing.T, checks []string) *env {
 			os.WriteFile(filepath.Join(st.Dir, "feature.go"), []byte("package main\n// v"+string(rune('0'+n))+"\n"), 0o644)
 			return &claude.Result{Text: "done"}
 		},
-		"code_review":    func(claude.Step, int) *claude.Result { return approve() },
-		"commit_message": func(claude.Step, int) *claude.Result { return structured(map[string]string{"summary": "Added the flag."}) },
+		"code_review": func(claude.Step, int) *claude.Result { return approve() },
+		"commit_message": func(claude.Step, int) *claude.Result {
+			return structured(map[string]string{"summary": "Added the flag."})
+		},
 	}}
 	host := &fakeHost{}
 	e := &Engine{Proj: p, Store: st, Claude: fc, Host: host, Sleep: func(context.Context, time.Duration) error { return nil }}
