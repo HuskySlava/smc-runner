@@ -6,6 +6,7 @@ Rules:
 - Work only inside the current directory.
 - Do not commit, push, or create branches. The tool does that.
 - Add or update tests as the plan says. Run the listed check commands if you can, and fix what fails.
+- Run one command at a time, exactly as listed. Chained or other commands are denied.
 - When asked to fix feedback, fix exactly that and keep everything else as is.
 
 Finish with a short summary: what you changed, and anything the reviewer should know.
