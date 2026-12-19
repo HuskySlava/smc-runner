@@ -3,7 +3,10 @@ package git
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"smc-runner/internal/secret"
 )
 
 // setup makes a bare origin with one commit on main and a clone of it.
@@ -75,6 +78,31 @@ func TestWorktreeLifecycle(t *testing.T) {
 	}
 	if _, err := Run(repo, "rev-parse", "--verify", "--quiet", "refs/heads/smc/SA-1"); err == nil {
 		t.Fatalf("branch should be gone")
+	}
+}
+
+func TestHooksDontGetSecrets(t *testing.T) {
+	repo := setup(t)
+	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv(secret.BitbucketToken, "tok-should-not-leak")
+	t.Setenv("SMC_TEST_PLAIN", "still-here")
+	rec := filepath.Join(t.TempDir(), "env")
+	hooks := filepath.Join(repo, ".git", "hooks")
+	mustRun(t, repo, "config", "core.hooksPath", hooks) // whatever the global config says
+	os.MkdirAll(hooks, 0o755)
+	if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nenv > '"+rec+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(repo, "b.txt"), []byte("b\n"), 0o644)
+	if changed, err := CommitAll(repo, "add b"); err != nil || !changed {
+		t.Fatalf("commit: %v %v", changed, err)
+	}
+	b, err := os.ReadFile(rec)
+	if err != nil || !strings.Contains(string(b), "SMC_TEST_PLAIN=still-here") {
+		t.Fatalf("the hook should run with the rest of the environment: %v\n%s", err, b)
+	}
+	if strings.Contains(string(b), "tok-should-not-leak") {
+		t.Fatalf("token reached the hook:\n%s", b)
 	}
 }
 

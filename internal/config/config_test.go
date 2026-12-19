@@ -79,6 +79,25 @@ func TestLoadGlobalJira(t *testing.T) {
 	}
 }
 
+func TestBitbucketEmail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, c := range []struct{ yaml, want string }{
+		{"jira: {email: jira@x.com}\nbitbucket: {email: ' bb@x.com '}\n", "bb@x.com"},
+		{"jira: {email: jira@x.com}\nbitbucket: {email: ' '}\n", "jira@x.com"},
+		{"jira: {email: jira@x.com}\n", "jira@x.com"},
+		{"projects: [/a]\n", ""},
+	} {
+		os.WriteFile(path, []byte(c.yaml), 0o644)
+		g, err := LoadGlobal(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := g.BitbucketEmail(); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.yaml, got, c.want)
+		}
+	}
+}
+
 func TestAddProject(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "config.yaml")
 	if err := AddProject(path, "/a"); err != nil {

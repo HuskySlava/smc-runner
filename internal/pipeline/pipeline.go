@@ -574,7 +574,11 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	defer lock.(*sync.Mutex).Unlock()
 
 	// Restart after the merge went through: just finish up.
-	if _, status, err := host.Mergeable(repo, s.PRNumber); err == nil && strings.HasPrefix(status, "MERGED") {
+	_, status, err := host.Mergeable(repo, s.PRNumber)
+	if err != nil {
+		return stuck("check PR: %v", err) // it may have merged: don't push to it
+	}
+	if strings.HasPrefix(status, "MERGED") {
 		e.say("%s: PR already merged; cleaning up", t.ID)
 		e.cleanup(t, s)
 		return nil
@@ -613,7 +617,6 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	}
 	subject := CommitSubject(e.Proj.CommitFormat, t, sum.Summary)
 
-	var status string
 	for i := range 5 {
 		ok, st, err := host.Mergeable(repo, s.PRNumber)
 		if err != nil {
@@ -622,6 +625,11 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 		status = st
 		if ok {
 			break
+		}
+		if strings.HasPrefix(st, "MERGED") { // by hand, in the meantime
+			e.say("%s: PR already merged; cleaning up", t.ID)
+			e.cleanup(t, s)
+			return nil
 		}
 		if !strings.Contains(st, "UNKNOWN") || i == 4 {
 			return stuck("PR is not mergeable (%s)", st)
