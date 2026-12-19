@@ -112,6 +112,13 @@ type Decision struct {
 
 type Store struct{ db *sql.DB }
 
+// DataVersion is the format of state.db, kept in its user_version. Bump it
+// when an older smc would misread the data or lose some of it by saving: a
+// renamed state or field, a changed column, or a new field that must survive.
+// If the old data needs converting, do it in Open before the new version is
+// stamped. 0 is a database from before versioning; its format is 1.
+const DataVersion = 1
+
 const schema = `
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runs (
@@ -124,17 +131,36 @@ CREATE TABLE IF NOT EXISTS decisions (task_id TEXT, gate TEXT, approve INTEGER, 
 `
 
 // Open opens (and creates) the store. Safe to use from two processes at once
-// (the runner and an approve command).
+// (the runner and an approve command). It refuses a database written by a
+// newer smc, without changing it.
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if err := prepare(db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("init %s: %w", path, err)
+		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 	return &Store{db: db}, nil
+}
+
+func prepare(db *sql.DB) error {
+	var v int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return err
+	}
+	if v > DataVersion {
+		return fmt.Errorf("a newer smc wrote this data (version %d, this smc supports up to %d); install a newer smc", v, DataVersion)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	if v < DataVersion {
+		_, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, DataVersion))
+		return err
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }

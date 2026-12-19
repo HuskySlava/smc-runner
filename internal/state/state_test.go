@@ -1,7 +1,9 @@
 package state
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -74,5 +76,55 @@ func TestRunsAndEvents(t *testing.T) {
 	ev, err := s.Events("SA-1", 10)
 	if err != nil || len(ev) != 2 || ev[0].Detail != "plan_approval" || ev[0].At.IsZero() {
 		t.Fatalf("events: %+v %v", ev, err)
+	}
+}
+
+func userVersion(t *testing.T, s *Store) int {
+	t.Helper()
+	var v int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestOpenRefusesNewerData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := userVersion(t, s); v != DataVersion {
+		t.Fatalf("new database has version %d", v)
+	}
+	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, DataVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for range 2 { // the refusal must not restamp it
+		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "newer smc") {
+			t.Fatalf("want a newer-data error, got %v", err)
+		}
+	}
+}
+
+func TestOpenStampsUnversionedData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Put(&Task{ID: "SA-1", State: Coding, PRNumber: 7})
+	if _, err := s.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Get("SA-1")
+	if err != nil || got.State != Coding || got.PRNumber != 7 || userVersion(t, s) != DataVersion {
+		t.Fatalf("got %+v, version %d, %v", got, userVersion(t, s), err)
 	}
 }

@@ -72,6 +72,8 @@ When you decline, your note wins over the step's default rules and is read liter
 
 Stop with Ctrl-C at any time. Running it again continues where it stopped.
 
+`smc version` shows which commit you run. To go back to an older one: `git checkout <commit> && make install`. If a newer smc changed the format of a project's `state.db`, an older one refuses to open that project instead of damaging it.
+
 ## Safety
 
 - Plan and review steps can only read. The coding step can edit only inside its task's worktree, and can run only the repo's check commands.

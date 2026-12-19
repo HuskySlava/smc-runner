@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"smc-runner/internal/git"
 	"sort"
 	"strings"
@@ -44,6 +45,7 @@ const usage = `smc - run coding tasks through Claude Code
   smc decline [-m msg] <project-dir> <task-id>
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
   smc cancel  <project-dir> <task-id>
+  smc version                           which commit this smc was built from
 
 Flags go before the arguments. Global config: ` + "%s" + `
 `
@@ -103,6 +105,11 @@ func main() {
 		err = need(args, 2, func() error { return retry(args[0], args[1], *msg) })
 	case "cancel":
 		err = need(args, 2, func() error { return cancel(args[0], args[1]) })
+	case "version":
+		err = need(args, 0, func() error {
+			fmt.Println(version())
+			return nil
+		})
 	default:
 		fmt.Fprintf(os.Stderr, usage, config.GlobalPath())
 		os.Exit(2)
@@ -111,6 +118,26 @@ func main() {
 		fmt.Fprintln(os.Stderr, "smc:", err)
 		os.Exit(1)
 	}
+}
+
+// version describes the build, from what the go command stamps into it.
+func version() string {
+	commit, date, dirty := "unknown commit", "", ""
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				commit = s.Value[:min(7, len(s.Value))]
+			case "vcs.time":
+				date = " from " + s.Value
+			case "vcs.modified":
+				if s.Value == "true" {
+					dirty = " + uncommitted changes"
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("smc %s%s%s, data version %d", commit, date, dirty, state.DataVersion)
 }
 
 func need(args []string, n int, f func() error) error {
