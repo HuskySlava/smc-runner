@@ -54,6 +54,36 @@ func TestLoadGlobalMissing(t *testing.T) {
 	}
 }
 
+func TestLoadGlobalNotifications(t *testing.T) {
+	dir := t.TempDir()
+	if g, err := LoadGlobal(filepath.Join(dir, "nope.yaml")); err != nil || !g.Notifications.Enabled || g.Notifications.UsageStep != 5 {
+		t.Fatalf("missing file: %+v %v", g, err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+	for _, c := range []struct {
+		yaml    string
+		enabled bool
+		step    int
+	}{
+		{"projects: []\n", true, 5},
+		{"notifications:\n", true, 5},
+		{"notifications:\n  enabled:\n  usage_step:\n", true, 5},
+		{"notifications:\n  enabled: false\n", false, 5},
+		{"notifications:\n  usage_step: 0\n", true, 0},
+		{"notifications:\n  enabled: true\n  usage_step: 10\n", true, 10},
+	} {
+		os.WriteFile(path, []byte(c.yaml), 0o644)
+		g, err := LoadGlobal(path)
+		if err != nil || g.Notifications.Enabled != c.enabled || g.Notifications.UsageStep != c.step {
+			t.Errorf("%q: %+v %v", c.yaml, g, err)
+		}
+	}
+	os.WriteFile(path, []byte("notifications:\n  usage_step: -1\n"), 0o644)
+	if _, err := LoadGlobal(path); err == nil {
+		t.Error("want an error for a negative step")
+	}
+}
+
 func TestAddProject(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "config.yaml")
 	if err := AddProject(path, "/a"); err != nil {

@@ -24,6 +24,7 @@ import (
 	"smc-runner/internal/claude"
 	"smc-runner/internal/config"
 	"smc-runner/internal/github"
+	"smc-runner/internal/notify"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -44,6 +45,7 @@ const usage = `smc - run coding tasks through Claude Code
   smc decline [-m msg] <project-dir> <task-id>
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
   smc cancel  <project-dir> <task-id>
+  smc notify-test                       send a sample desktop notification
 
 Flags go before the arguments. Global config: ` + "%s" + `
 `
@@ -103,6 +105,10 @@ func main() {
 		err = need(args, 2, func() error { return retry(args[0], args[1], *msg) })
 	case "cancel":
 		err = need(args, 2, func() error { return cancel(args[0], args[1]) })
+	case "notify-test":
+		err = need(args, 0, func() error {
+			return notify.Desktop{}.Send("smc: test notification", "Notifications work.")
+		})
 	default:
 		fmt.Fprintf(os.Stderr, usage, config.GlobalPath())
 		os.Exit(2)
@@ -524,6 +530,16 @@ func serve(cfgPath, addr string) error {
 	hub := &scheduler.Hub{GlobalPath: cfgPath, Shared: sh}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if g.Notifications.Enabled {
+		n := &scheduler.Notices{
+			Notifier: notify.NewAsync(ctx, notify.Desktop{}, func(format string, a ...any) {
+				fmt.Fprintf(os.Stderr, "warning: "+format+"\n", a...)
+			}),
+			UsageStep: g.Notifications.UsageStep,
+		}
+		sh.Usage.OnReading, sh.Usage.OnPause, sh.Usage.OnResume = n.Reading, n.Paused, n.Resumed
+		hub.Notices = n
+	}
 	hub.Start(ctx, g.Projects)
 	for dir, e := range hub.Errors() {
 		fmt.Fprintf(os.Stderr, "warning: %s: %s\n", dir, e)

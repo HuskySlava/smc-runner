@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,6 +282,148 @@ func TestUsagePause(t *testing.T) {
 	v.advance(t, state.PlanApproval)
 	if len(slept) != 1 || slept[0] != time.Hour+time.Minute {
 		t.Fatalf("slept %v, want one pause of 1h1m before the review", slept)
+	}
+}
+
+// recordPauses counts pauses and resumes in order, e.g. "pause 13:01".
+func recordPauses(u *Usage) func() string {
+	var mu sync.Mutex
+	var got []string
+	add := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, s)
+	}
+	u.OnPause = func(until time.Time) { add("pause " + until.UTC().Format("15:04")) }
+	u.OnResume = func() { add("resume") }
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(got, ", ")
+	}
+}
+
+func TestOnePausePerLimit(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Usage = &Usage{PauseAt: 0.6}
+	got := recordPauses(v.e.Usage)
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var later atomic.Bool
+	v.e.Now = func() time.Time {
+		if later.Load() {
+			return start.Add(2 * time.Hour)
+		}
+		return start
+	}
+	asleep, wake := make(chan struct{}, 2), make(chan struct{})
+	v.e.Sleep = func(ctx context.Context, _ time.Duration) error {
+		asleep <- struct{}{}
+		select {
+		case <-wake:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	reset := start.Add(time.Hour).Unix()
+	v.fc.byStep["plan"] = func(_ claude.Step, n int) *claude.Result {
+		r := &claude.Result{Text: "plan"}
+		if n == 1 {
+			r.RateLimit = &claude.RateLimitInfo{Status: "rejected", ResetsAt: reset, Windows: map[string]claude.Window{
+				"five_hour": {Utilization: 1, ResetsAt: reset},
+			}}
+		}
+		return r
+	}
+
+	ctx := context.Background()
+	errs := make(chan error, 2)
+	go func() { // hits the limit
+		_, err := v.e.run(ctx, "SA-1", "plan", claude.Step{})
+		errs <- err
+	}()
+	<-asleep
+	go func() { errs <- v.e.waitForUsage(ctx) }() // sees it before starting
+	<-asleep
+	if got() != "pause 13:01" {
+		t.Fatalf("while waiting: %s", got())
+	}
+	later.Store(true)
+	close(wake)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got() != "pause 13:01, resume" {
+		t.Fatalf("got %s", got())
+	}
+}
+
+func TestCancelledPauseDoesNotResume(t *testing.T) {
+	u := &Usage{}
+	got := recordPauses(u)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	e := &Engine{Usage: u, Now: func() time.Time { return now }, Sleep: sleepCtx}
+	if err := e.pause(ctx, now.Add(time.Hour), "limit hit"); err == nil {
+		t.Fatal("want the ctx error")
+	}
+	if got() != "pause 13:01" {
+		t.Fatalf("got %s", got())
+	}
+	e.Usage = nil // no shared usage: must not crash
+	e.pause(ctx, now, "limit hit")
+}
+
+func TestPauseAnnouncedAgainWhenMuchLater(t *testing.T) {
+	u := &Usage{}
+	got := recordPauses(u)
+	at := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	u.enter(at)
+	u.enter(at.Add(10 * time.Minute))
+	u.enter(at.Add(5 * time.Hour))
+	u.enter(at)
+	for range 4 {
+		u.leave(true)
+	}
+	u.enter(at) // a new pause
+	if got() != "pause 13:00, pause 18:00, resume, pause 13:00" {
+		t.Fatalf("got %s", got())
+	}
+}
+
+func TestNeedsMeAt(t *testing.T) {
+	v := newEnv(t, nil)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	v.e.Now = func() time.Time { return now }
+	check := func(s *state.Task, want time.Time) {
+		t.Helper()
+		saved, _ := v.e.Store.Get(s.ID)
+		if !s.NeedsMeAt.Equal(want) || !saved.NeedsMeAt.Equal(want) {
+			t.Fatalf("NeedsMeAt = %s (saved %s), want %s", s.NeedsMeAt, saved.NeedsMeAt, want)
+		}
+	}
+	first := now
+	check(v.advance(t, state.PlanApproval), first)
+	now = now.Add(time.Hour)
+	check(v.advance(t, state.PlanApproval), first) // still the same wait
+	v.decide(state.PlanApproval, false, "shorter")
+	check(v.advance(t, state.PlanApproval), now) // back after a decline
+
+	now = now.Add(time.Hour)
+	v.decide(state.PlanApproval, true, "")
+	check(v.advance(t, state.CodeApproval), now)
+
+	// Stuck, and stuck again after a retry.
+	v.fc.byStep["code_review"] = func(claude.Step, int) *claude.Result { return &claude.Result{Text: "no verdict"} }
+	for range 2 {
+		now = now.Add(time.Hour)
+		s, _ := v.e.Store.Get("SA-1")
+		s.State = state.CodeReview
+		v.e.Store.Put(s)
+		check(v.advance(t, state.NeedsMe), now)
 	}
 }
 

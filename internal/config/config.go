@@ -20,6 +20,10 @@ type Global struct {
 		MaxParallel  int     `yaml:"max_parallel"`   // default 3
 		UsagePauseAt float64 `yaml:"usage_pause_at"` // 0..1, default 0.6
 	} `yaml:"limits"`
+	Notifications struct {
+		Enabled   bool `yaml:"enabled"`    // default true
+		UsageStep int  `yaml:"usage_step"` // percent, default 5; 0 = no usage notifications
+	} `yaml:"notifications"`
 	Projects []string `yaml:"projects"`
 }
 
@@ -87,8 +91,13 @@ func GlobalPath() string {
 // LoadGlobal reads the global config; a missing file gives defaults.
 func LoadGlobal(path string) (*Global, error) {
 	g := &Global{}
+	// Set before reading, so an explicit false or 0 is kept.
+	g.Notifications.Enabled, g.Notifications.UsageStep = true, 5
 	if err := readYAML(path, g); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	if g.Notifications.UsageStep < 0 {
+		return nil, fmt.Errorf("%s: notifications.usage_step must be 0 or more, got %d", path, g.Notifications.UsageStep)
 	}
 	if g.Claude.Bin == "" {
 		g.Claude.Bin = "claude"

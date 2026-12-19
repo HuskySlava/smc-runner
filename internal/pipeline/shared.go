@@ -14,11 +14,24 @@ import (
 type Usage struct {
 	PauseAt float64 // pause new steps at this utilization (0..1); 0 = never
 
+	// Optional hooks, set before use. They are called with the lock held, to
+	// keep their order: they must not block or call back into Usage.
+	OnReading func([]Window)        // new usage numbers
+	OnPause   func(until time.Time) // work pauses; again only if until moves much later
+	OnResume  func()                // the last waiting task went on
+
 	mu     sync.Mutex
 	rate   *claude.RateLimitInfo
 	seenAt time.Time
 	hits   []LimitHit
+
+	waiters   int       // tasks in the current pause
+	announced time.Time // the until given to OnPause
+	resumed   bool      // a waiter left because its wait was over
 }
+
+// pauseMoved is how much later a pause must end to be announced again.
+const pauseMoved = 20 * time.Minute
 
 // LimitHit records a usage limit or pause.
 type LimitHit struct {
@@ -40,6 +53,44 @@ func (u *Usage) update(rl *claude.RateLimitInfo, now time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.rate, u.seenAt = rl, now
+	if u.OnReading != nil {
+		u.OnReading(u.windows())
+	}
+}
+
+// enter adds a task to the current pause, or starts one.
+func (u *Usage) enter(until time.Time) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.waiters++
+	if u.waiters == 1 || until.After(u.announced.Add(pauseMoved)) {
+		u.announced = until
+		if u.OnPause != nil {
+			u.OnPause(until)
+		}
+	}
+}
+
+// leave takes a task out of the pause; ok is false if it was stopped while
+// waiting. The pause ends with its last task.
+func (u *Usage) leave(ok bool) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.waiters--
+	u.resumed = u.resumed || ok
+	if u.waiters > 0 {
+		return
+	}
+	if u.resumed && u.OnResume != nil {
+		u.OnResume()
+	}
+	u.announced, u.resumed = time.Time{}, false
 }
 
 func (u *Usage) recordHit(h LimitHit) {
@@ -61,13 +112,20 @@ func (u *Usage) Snapshot() (windows []Window, hits []LimitHit, seenAt time.Time)
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.rate != nil {
-		for name, w := range u.rate.Windows {
-			windows = append(windows, Window{Name: name, Utilization: w.Utilization, ResetsAt: time.Unix(w.ResetsAt, 0)})
-		}
+	return u.windows(), append([]LimitHit(nil), u.hits...), u.seenAt
+}
+
+// windows lists the last seen windows by name. Call with the lock held.
+func (u *Usage) windows() []Window {
+	if u.rate == nil {
+		return nil
 	}
-	sort.Slice(windows, func(i, j int) bool { return windows[i].Name < windows[j].Name })
-	return windows, append([]LimitHit(nil), u.hits...), u.seenAt
+	var out []Window
+	for name, w := range u.rate.Windows {
+		out = append(out, Window{Name: name, Utilization: w.Utilization, ResetsAt: time.Unix(w.ResetsAt, 0)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 // pauseUntil returns when the busiest window over the pause level resets,
