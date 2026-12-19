@@ -1,0 +1,7 @@
+{{define "live"}}
+<div class="title-row"><h2>Now: {{steps .Step}} · running for <span id="now-dur">{{dur .Time}}</span></h2><a class="small" href="{{.URL}}">full log</a></div>
+<ol id="now-lines" data-file="{{.File}}">
+  {{range .Lines}}<li data-key="{{.Key}}"{{if .Bad}} class="err"{{end}}><time></time> <span>{{.Text}}</span></li>
+  {{end}}
+</ol>
+{{end}}

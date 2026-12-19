@@ -20,6 +20,9 @@
   {{with $v.Note}}<p class="flash">{{.}}</p>{{end}}
 </section>
 
+{{/* Not data-live: live.js updates it and adds the times. */}}
+<section id="now" data-url="{{$base}}/live"{{if not .Live}} hidden{{end}}>{{with .Live}}{{template "live" .}}{{end}}</section>
+
 {{if isPlanGate $v}}
 <section class="gate">
   <h2>Approve the plan?</h2>

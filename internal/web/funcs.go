@@ -38,13 +38,7 @@ var funcs = template.FuncMap{
 		}
 		return ""
 	},
-	"trunc": func(n int, s string) string {
-		s = strings.Join(strings.Fields(s), " ")
-		if r := []rune(s); len(r) > n {
-			return string(r[:n]) + "…"
-		}
-		return s
-	},
+	"trunc": trunc,
 	"label": func(v scheduler.TaskView) string {
 		if v.Problem != "" {
 			return "can't schedule"
@@ -127,6 +121,15 @@ var funcs = template.FuncMap{
 	"join":  func(s []string) string { return strings.Join(s, ", ") },
 	"add":   func(a, b int) int { return a + b },
 	"steps": func(s string) string { return strings.ReplaceAll(s, "_", " ") },
+}
+
+// trunc puts s on one line and cuts it to n characters.
+func trunc(n int, s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }
 
 func isPlanGate(v scheduler.TaskView) bool { return v.State.State == state.PlanApproval && !v.Decision }

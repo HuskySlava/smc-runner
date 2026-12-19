@@ -103,6 +103,15 @@ select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); ba
 .row label { display: inline; margin: 0; }
 details { margin: 6px 0; }
 
+/* What Claude is doing now, on the task page; updated by live.js. */
+#now h2 { margin-bottom: 8px; }
+#now .title-row { align-items: baseline; }
+#now-lines { list-style: none; margin: 0; padding: 8px 12px; max-height: 320px; overflow-y: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+#now-lines li { display: flex; gap: 10px; }
+#now-lines time { flex: none; width: 5ch; color: var(--muted); font-variant-numeric: tabular-nums; }
+#now-lines span { min-width: 0; overflow-wrap: anywhere; }
+#now-lines .err { color: var(--bad); }
+
 /* The gantt on the project page, drawn by gantt.js. */
 #gantt :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tools { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin: 10px 0; }

@@ -57,6 +57,7 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /p/{proj}", s.project)
 	mux.HandleFunc("GET /p/{proj}/report", s.report)
 	mux.HandleFunc("GET /p/{proj}/t/{id}", s.task)
+	mux.HandleFunc("GET /p/{proj}/t/{id}/live", s.live)
 	mux.HandleFunc("GET /p/{proj}/t/{id}/plan/{file}", s.planFile)
 	mux.HandleFunc("GET /p/{proj}/t/{id}/log/{file}", s.logFile)
 	mux.HandleFunc("POST /p/{proj}/t/{id}/{action}", s.action)
@@ -277,6 +278,7 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 type taskData struct {
 	Proj     string
 	View     scheduler.TaskView
+	Live     *liveData // nil = no step is running
 	Plan     string
 	Versions []planVersion // newest first
 	Runs     []state.Run
@@ -305,7 +307,7 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	d := taskData{Proj: p.Name, View: v}
+	d := taskData{Proj: p.Name, View: v, Live: liveNow(p, id)}
 	if b, err := os.ReadFile(pipeline.PlanPath(p.Dir(), id)); err == nil {
 		d.Plan = string(b)
 	}
@@ -415,6 +417,7 @@ type logEntry struct {
 	Kind  string // text, tool, result, error, info
 	Title string
 	Body  string
+	Input json.RawMessage // a tool call's arguments
 }
 
 type logData struct {
@@ -461,73 +464,81 @@ func summarize(path string) []logEntry {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	for sc.Scan() {
-		var e struct {
-			Type, Subtype string
-			Model         string   `json:"model"`
-			Tools         []string `json:"tools"`
-			Message       struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-			Result    string  `json:"result"`
-			IsError   bool    `json:"is_error"`
-			NumTurns  int     `json:"num_turns"`
-			Cost      float64 `json:"total_cost_usd"`
-			Duration  int64   `json:"duration_ms"`
-			Error     string  `json:"error"`
-			Attempt   int     `json:"attempt"`
-			RateLimit *struct {
-				Status string `json:"status"`
-			} `json:"rate_limit_info"`
+		out = append(out, parseLine(sc.Bytes())...)
+	}
+	return out
+}
+
+// parseLine returns the steps in one line of a stream-json log: none if the
+// line is unknown or broken.
+func parseLine(line []byte) []logEntry {
+	var e struct {
+		Type, Subtype string
+		Model         string   `json:"model"`
+		Tools         []string `json:"tools"`
+		Message       struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+		Result    string  `json:"result"`
+		IsError   bool    `json:"is_error"`
+		NumTurns  int     `json:"num_turns"`
+		Cost      float64 `json:"total_cost_usd"`
+		Duration  int64   `json:"duration_ms"`
+		Error     string  `json:"error"`
+		Attempt   int     `json:"attempt"`
+		RateLimit *struct {
+			Status string `json:"status"`
+		} `json:"rate_limit_info"`
+	}
+	if json.Unmarshal(line, &e) != nil {
+		return nil
+	}
+	var out []logEntry
+	switch e.Type {
+	case "system":
+		switch e.Subtype {
+		case "init":
+			out = append(out, logEntry{Kind: "info", Title: "start · " + e.Model, Body: "tools: " + strings.Join(e.Tools, ", ")})
+		case "api_retry":
+			out = append(out, logEntry{Kind: "error", Title: fmt.Sprintf("API retry %d", e.Attempt), Body: e.Error})
 		}
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			continue
+	case "assistant", "user":
+		var items []struct {
+			Type    string          `json:"type"`
+			Text    string          `json:"text"`
+			Name    string          `json:"name"`
+			Input   json.RawMessage `json:"input"`
+			Content json.RawMessage `json:"content"`
+			IsError bool            `json:"is_error"`
 		}
-		switch e.Type {
-		case "system":
-			switch e.Subtype {
-			case "init":
-				out = append(out, logEntry{Kind: "info", Title: "start · " + e.Model, Body: "tools: " + strings.Join(e.Tools, ", ")})
-			case "api_retry":
-				out = append(out, logEntry{Kind: "error", Title: fmt.Sprintf("API retry %d", e.Attempt), Body: e.Error})
-			}
-		case "assistant", "user":
-			var items []struct {
-				Type    string          `json:"type"`
-				Text    string          `json:"text"`
-				Name    string          `json:"name"`
-				Input   json.RawMessage `json:"input"`
-				Content json.RawMessage `json:"content"`
-				IsError bool            `json:"is_error"`
-			}
-			if json.Unmarshal(e.Message.Content, &items) != nil {
-				continue
-			}
-			for _, it := range items {
-				switch it.Type {
-				case "text":
-					if strings.TrimSpace(it.Text) != "" {
-						out = append(out, logEntry{Kind: "text", Title: "Claude", Body: it.Text})
-					}
-				case "tool_use":
-					out = append(out, logEntry{Kind: "tool", Title: it.Name, Body: toolInput(it.Input)})
-				case "tool_result":
-					body := toolResult(it.Content)
-					kind := "result"
-					if it.IsError {
-						kind = "error"
-					}
-					out = append(out, logEntry{Kind: kind, Title: "result", Body: clip(body, 1500)})
+		if json.Unmarshal(e.Message.Content, &items) != nil {
+			return nil
+		}
+		for _, it := range items {
+			switch it.Type {
+			case "text":
+				if strings.TrimSpace(it.Text) != "" {
+					out = append(out, logEntry{Kind: "text", Title: "Claude", Body: it.Text})
 				}
+			case "tool_use":
+				out = append(out, logEntry{Kind: "tool", Title: it.Name, Body: toolInput(it.Input), Input: it.Input})
+			case "tool_result":
+				body := toolResult(it.Content)
+				kind := "result"
+				if it.IsError {
+					kind = "error"
+				}
+				out = append(out, logEntry{Kind: kind, Title: "result", Body: clip(body, 1500)})
 			}
-		case "result":
-			title := fmt.Sprintf("done · %s · %d turns · %s · ≈$%.3f", e.Subtype, e.NumTurns,
-				(time.Duration(e.Duration) * time.Millisecond).Round(time.Second), e.Cost)
-			kind := "info"
-			if e.IsError {
-				kind = "error"
-			}
-			out = append(out, logEntry{Kind: kind, Title: title, Body: clip(e.Result, 4000)})
 		}
+	case "result":
+		title := fmt.Sprintf("done · %s · %d turns · %s · ≈$%.3f", e.Subtype, e.NumTurns,
+			(time.Duration(e.Duration) * time.Millisecond).Round(time.Second), e.Cost)
+		kind := "info"
+		if e.IsError {
+			kind = "error"
+		}
+		out = append(out, logEntry{Kind: kind, Title: title, Body: clip(e.Result, 4000)})
 	}
 	return out
 }
