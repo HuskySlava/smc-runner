@@ -565,6 +565,51 @@ func TestUsageWaitsAreSaved(t *testing.T) {
 	}
 }
 
+func TestCurrentStep(t *testing.T) {
+	v := newEnv(t, nil)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	v.e.Now = func() time.Time { return now }
+	var seen []string // the current log at each OnStep, "." for none
+	v.e.OnStep = func() {
+		c, _ := v.e.Current("SA-1")
+		seen = append(seen, strings.TrimSuffix(filepath.Base(c.LogPath), ".jsonl"))
+	}
+	slept := 0
+	v.e.Sleep = func(context.Context, time.Duration) error {
+		slept++
+		if c, ok := v.e.Current("SA-1"); ok {
+			t.Errorf("current while waiting for usage: %+v", c)
+		}
+		return nil
+	}
+	check := func(st claude.Step, step string) {
+		t.Helper()
+		want := Current{Step: step, LogPath: st.LogPath, Dir: st.Dir, Start: now}
+		if c, ok := v.e.Current("SA-1"); !ok || c != want || c.Dir == "" {
+			t.Errorf("current = %+v %v, want %+v", c, ok, want)
+		}
+		os.WriteFile(st.LogPath, nil, 0o644) // as the real one: the next run gets a new name
+	}
+	v.fc.byStep["plan"] = func(st claude.Step, n int) *claude.Result {
+		check(st, "plan")
+		if n == 1 {
+			return &claude.Result{IsError: true, Text: "You've hit your limit"}
+		}
+		return &claude.Result{Text: "plan"}
+	}
+	v.fc.byStep["plan_review"] = func(st claude.Step, _ int) *claude.Result {
+		check(st, "plan_review")
+		return approve()
+	}
+	v.advance(t, state.PlanApproval)
+	if c, ok := v.e.Current("SA-1"); ok || slept != 1 {
+		t.Fatalf("at the gate: %+v, slept %d times", c, slept)
+	}
+	if got := strings.Join(seen, " "); got != "01-plan . 02-plan . 03-plan_review ." {
+		t.Fatalf("OnStep: %s", got)
+	}
+}
+
 func TestInterruptedWaitIsClosed(t *testing.T) {
 	v := newEnv(t, nil)
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
