@@ -420,6 +420,49 @@ func TestReplanWaitsForBlockerApproval(t *testing.T) {
 	}
 }
 
+// A tool error must not be tried again on every pass: the step before it may
+// have used Claude.
+func TestToolErrorBacksOff(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": ""})
+	now := time.Now()
+	sh.Now = func() time.Time { return now }
+	p, _ := Open(proj, sh)
+	defer p.Close()
+	// The plan can't be saved: a file is where its folder should be.
+	plans := filepath.Join(config.SMCDir(proj), "plans")
+	if err := os.WriteFile(plans, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ticks := func() {
+		for range 5 {
+			p.Tick(context.Background())
+			p.wg.Wait()
+		}
+	}
+	ticks()
+	if n := fc.count("A/plan"); n != 1 {
+		t.Fatalf("%d plan steps in the first passes, want 1", n)
+	}
+	if note := p.Snapshot().Tasks[0].Note; !strings.Contains(note, "smc failed on it") {
+		t.Fatalf("note: %q", note)
+	}
+	now = now.Add(retryAfter(1))
+	ticks()
+	now = now.Add(retryAfter(1)) // the second wait is longer
+	ticks()
+	if n := fc.count("A/plan"); n != 2 {
+		t.Fatalf("%d plan steps after the first wait, want 2", n)
+	}
+
+	// Fixed: the next try works and the wait is forgotten.
+	os.Remove(plans)
+	now = now.Add(retryAfter(2))
+	settle(t, p)
+	if got := states(t, p); got["A"] != state.PlanApproval || p.Snapshot().Tasks[0].Note != "" {
+		t.Fatalf("after the fix: %v, note %q", got, p.Snapshot().Tasks[0].Note)
+	}
+}
+
 func TestProblems(t *testing.T) {
 	proj, fc, sh := newProject(t, "auto", map[string]string{"A": "B", "B": "A", "C": "X"})
 	os.WriteFile(filepath.Join(config.SMCDir(proj), "tasks", "bad.md"), []byte("nope"), 0o644)
