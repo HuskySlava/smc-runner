@@ -9,7 +9,7 @@ Tasks that don't block each other run in parallel. A task's plan is written once
 
 ```sh
 make build                        # → bin/smc (Go 1.25+)
-brew install gh && gh auth login  # PRs go through gh
+brew install gh && gh auth login  # for repos on GitHub: PRs go through gh
 ```
 
 Global config, `~/.config/smc-runner/config.yaml` (all optional):
@@ -32,7 +32,7 @@ A project is a folder whose subfolders are git repos, plus a `.smc/` folder:
 
 ```
 smart-assistant/
-  backend/   frontend/          # repos (origin on GitHub)
+  backend/   frontend/          # repos (each with an origin on a code host)
   .smc/
     project.yaml                # `smc init smart-assistant` writes a sample
     tasks/CT-1738.md            # one file per task
@@ -51,9 +51,23 @@ depends_on: [CT-1735]
 Add rate limiting to the login endpoint…
 ```
 
-`smc init` also writes `.smc/GUIDE.md`: point an AI at it ("read .smc/GUIDE.md and set this project up with me") and it walks you through the config and the gantt. Run `smc check <project>` to validate.
+`smc init` also writes `.smc/GUIDE.md`: point an AI at it ("read .smc/GUIDE.md and set this project up with me") and it walks you through the config and the gantt. Run `smc check <project>` to validate. It also checks that each repo's code host is supported and that you are logged in to it.
 
 Edit, add or remove task files any time. A plan that isn't coded yet is redone when its task or a blocker's plan changes.
+
+### Code hosts
+
+The tool picks each repo's code host from its `origin` address, so one project can mix hosts. GitHub (github.com) works today. Bitbucket Cloud (bitbucket.org) is recognized but not supported yet: tasks on such a repo go to "needs you", and other repos carry on.
+
+If `origin` uses an SSH alias, such as `git@work-github:me/repo.git`, or another address the tool doesn't know, name the host in `project.yaml`:
+
+```yaml
+repos:
+  backend:
+    host: github   # or bitbucket
+```
+
+`project.yaml` is read at start: restart `smc` after changing it, then retry the stuck task.
 
 ## Run
 

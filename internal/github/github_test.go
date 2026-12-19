@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"smc-runner/internal/codehost"
 )
 
 func TestPRNumber(t *testing.T) {
@@ -22,14 +24,14 @@ func TestFilterHuman(t *testing.T) {
 	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	out := "" +
 		`{"body":"old","created_at":"2025-12-31T00:00:00Z"}` + "\n" +
-		`{"body":"AI review\n\n` + Marker + `","created_at":"2026-01-02T00:00:00Z"}` + "\n" +
+		`{"body":"AI review\n\n` + codehost.Marker + `","created_at":"2026-01-02T00:00:00Z"}` + "\n" +
 		`{"body":"rename this","path":"main.go","line":7,"created_at":"2026-01-02T00:00:00Z"}` + "\n" +
 		`{"body":"add a test","created_at":"2026-01-03T00:00:00Z"}` + "\n"
 	cs, err := parseComments(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := Format(filterHuman(cs, since))
+	got := codehost.Format(codehost.FilterHuman(cs, since))
 	want := "- main.go:7: rename this\n- add a test\n"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
@@ -62,8 +64,27 @@ func TestCreateDraftPRAndComment(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(rec)
-	if !strings.Contains(string(b), Marker) {
+	if !strings.Contains(string(b), codehost.Marker) {
 		t.Fatalf("comment must carry the marker: %s", b)
+	}
+}
+
+func TestCheck(t *testing.T) {
+	g, rec := fakeGH(t, "Logged in")
+	if err := g.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(rec); !strings.Contains(string(b), "auth status --hostname github.com") {
+		t.Fatalf("bad call: %s", b)
+	}
+
+	bin := filepath.Join(t.TempDir(), "gh")
+	os.WriteFile(bin, []byte("#!/bin/sh\necho 'no accounts' >&2\nexit 1\n"), 0o755)
+	if err := (GH{Bin: bin}).Check(); err == nil || !strings.Contains(err.Error(), "gh auth login") || !strings.Contains(err.Error(), "no accounts") {
+		t.Fatalf("logged out: %v", err)
+	}
+	if err := (GH{Bin: "smc-no-such-gh"}).Check(); err == nil || !strings.Contains(err.Error(), "not installed") {
+		t.Fatalf("missing: %v", err)
 	}
 }
 

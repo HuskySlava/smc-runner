@@ -46,7 +46,7 @@
 {{else if isCodeGate $v}}
 <section class="gate">
   <h2>Approve the PR?</h2>
-  <p>Review it on GitHub: <a href="{{$v.State.PRURL}}" target="_blank" rel="noopener">{{$v.State.PRURL}} ↗</a>. To ask for changes, leave normal comments on the PR, then decline here. The AI reads them.</p>
+  <p>Review it here: <a href="{{$v.State.PRURL}}" target="_blank" rel="noopener">{{$v.State.PRURL}} ↗</a>. To ask for changes, leave normal comments on the PR, then decline here. The AI reads them.</p>
   <form method="post">
     <input type="hidden" name="token" value="{{$.Token}}">
     <label>Message <span class="muted small">(optional, added to your PR comments)</span></label>
