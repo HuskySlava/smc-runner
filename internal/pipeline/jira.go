@@ -16,20 +16,31 @@ const (
 	JiraRetry = 30 * time.Second // wait between tries while planning waits for Jira
 )
 
-// Jira reads issues.
+// Jira reads and moves issues; see jira.Client.
 type Jira interface {
 	Issue(ctx context.Context, key string) (*jira.Issue, error)
+	Transitions(ctx context.Context, key string) ([]jira.Transition, error)
+	Move(ctx context.Context, key, status string) error
+}
+
+func (e *Engine) readJira(ctx context.Context, key string) (*jira.Issue, error) {
+	if e.Jira == nil {
+		return nil, errors.New("jira is not configured")
+	}
+	return e.Jira.Issue(ctx, key)
+}
+
+// jiraCopy is the issue as saved for a task linked to key.
+func jiraCopy(key string, is *jira.Issue, at time.Time) *state.JiraIssue {
+	return &state.JiraIssue{Key: key, Title: is.Summary, Description: is.Description,
+		Status: is.Status.Name, URL: is.URL, ReadAt: at}
 }
 
 // CheckJira reads the task's issue and saves what it saw. A failed read is
 // part of the result; an error means the tool itself failed (store, ctx).
 func (e *Engine) CheckJira(ctx context.Context, t *task.Task) (*state.JiraCheck, error) {
 	c := &state.JiraCheck{Key: t.Jira, At: e.Now()}
-	var is *jira.Issue
-	err := errors.New("jira is not configured")
-	if e.Jira != nil {
-		is, err = e.Jira.Issue(ctx, t.Jira)
-	}
+	is, err := e.readJira(ctx, t.Jira)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -43,8 +54,7 @@ func (e *Engine) CheckJira(ctx context.Context, t *task.Task) (*state.JiraCheck,
 			c.Issue = prev.Issue
 		}
 	} else {
-		c.Issue = &state.JiraIssue{Key: t.Jira, Title: is.Summary, Description: is.Description,
-			Status: is.Status.Name, URL: is.URL, ReadAt: c.At}
+		c.Issue = jiraCopy(t.Jira, is, c.At)
 	}
 	return c, e.Store.PutJiraCheck(t.ID, c)
 }

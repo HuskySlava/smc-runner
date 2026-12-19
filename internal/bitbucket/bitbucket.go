@@ -77,6 +77,11 @@ type pullRequest struct {
 	Links       links  `json:"links"`
 	Source      end    `json:"source"`
 	Destination end    `json:"destination"`
+	Author      user   `json:"author"`
+}
+
+type user struct {
+	UUID string `json:"uuid"`
 }
 
 type links struct {
@@ -187,14 +192,24 @@ func (c Cloud) MarkReady(dir string, number int) error {
 	}, nil)
 }
 
-// HumanComments returns general and inline comments created after since,
-// minus the tool's own.
+// HumanComments returns my general and inline comments created after since,
+// minus the tool's own. Other people's are ignored. The PR's author is me: the
+// tool opened it with my token (asking for the user needs one more scope).
 func (c Cloud) HumanComments(dir string, number int, since time.Time) ([]codehost.Comment, error) {
 	u, err := c.prURL(dir, number)
 	if err != nil {
 		return nil, err
 	}
+	pr, err := c.pr(u)
+	if err != nil {
+		return nil, err
+	}
+	me := pr.Author.UUID
+	if me == "" {
+		return nil, errors.New("bitbucket: the PR has no author, so there is no telling which comments are mine")
+	}
 	type comment struct {
+		User    user `json:"user"`
 		Content struct {
 			Raw string `json:"raw"`
 		} `json:"content"`
@@ -222,10 +237,10 @@ func (c Cloud) HumanComments(dir string, number int, since time.Time) ([]codehos
 			line = cm.Inline.From
 		}
 		all = append(all, codehost.Comment{
-			Body: cm.Content.Raw, Path: cm.Inline.Path, Line: line, CreatedAt: cm.CreatedOn, URL: cm.Links.HTML.Href,
+			Author: cm.User.UUID, Body: cm.Content.Raw, Path: cm.Inline.Path, Line: line, CreatedAt: cm.CreatedOn, URL: cm.Links.HTML.Href,
 		})
 	}
-	return codehost.FilterHuman(all, since), nil
+	return codehost.FilterHuman(all, me, since), nil
 }
 
 const gitCheck = "git_mergeability_check"

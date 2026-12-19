@@ -19,6 +19,42 @@ type fakeJira struct {
 	issue jira.Issue
 	err   error
 	reads int
+
+	allowed []jira.Status // where the issue can move
+	moves   []string
+	lost    bool // moves work, but the answer gets lost
+}
+
+func (f *fakeJira) Transitions(context.Context, string) ([]jira.Transition, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	var out []jira.Transition
+	for _, s := range f.allowed {
+		out = append(out, jira.Transition{Name: "to " + s.Name, To: s})
+	}
+	return out, nil
+}
+
+func (f *fakeJira) Move(_ context.Context, key, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.moves = append(f.moves, status)
+	if f.err != nil {
+		return f.err
+	}
+	for _, s := range f.allowed {
+		if strings.EqualFold(s.Name, status) {
+			f.issue.Status = s
+			if f.lost {
+				return errDown
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("jira %s can't move to %q", key, status)
 }
 
 func (f *fakeJira) Issue(_ context.Context, key string) (*jira.Issue, error) {

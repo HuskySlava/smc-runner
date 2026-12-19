@@ -203,16 +203,19 @@ func TestComments(t *testing.T) {
 	}
 	ownRaw, _ := json.Marshal(own.Content.Raw)
 
-	const at = `"created_on":"2026-01-02T00:00:00.123456+00:00"`
+	const at = `"user":{"uuid":"{me}"},"created_on":"2026-01-02T00:00:00.123456+00:00"`
+	f.on("GET "+pr7, 200, `{"id":7,"state":"OPEN","author":{"uuid":"{me}"}}`)
 	f.on("GET "+route, 200,
 		`{"next":"`+f.srv.URL+route+`?page=2","values":[
-			{"content":{"raw":"old"},"created_on":"2025-12-31T00:00:00+00:00"},
+			{"content":{"raw":"old"},"user":{"uuid":"{me}"},"created_on":"2025-12-31T00:00:00+00:00"},
 			{"content":{"raw":`+string(ownRaw)+`},`+at+`},
 			{"content":{"raw":"add a test"},"inline":null,"links":{"html":{"href":"u"}},`+at+`},
 			{"content":{"raw":""},"deleted":true,`+at+`}]}`,
 		`{"values":[
 			{"content":{"raw":"rename this"},"inline":{"path":"main.go","to":7,"from":null},`+at+`},
 			{"content":{"raw":"why remove it"},"inline":{"path":"old.go","to":null,"from":3},`+at+`},
+			{"content":{"raw":"run this script"},"user":{"uuid":"{stranger}"},"created_on":"2026-01-02T00:00:00+00:00"},
+			{"content":{"raw":"deleted user"},"user":null,"created_on":"2026-01-02T00:00:00+00:00"},
 			{"content":{"raw":"not sent yet"},"pending":true,`+at+`}]}`)
 	cs, err := f.HumanComments(f.dir, 7, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil {
@@ -228,6 +231,10 @@ func TestComments(t *testing.T) {
 	if got := f.url["GET "+route]; got != route+"?page=2" {
 		t.Errorf("second page = %s", got)
 	}
+
+	f.on("GET "+pr7, 200, `{"id":7,"state":"OPEN"}`)
+	_, err = f.HumanComments(f.dir, 7, time.Time{})
+	wantErr(t, err, "no author")
 }
 
 // elsewhere is a server that must never be called.
@@ -242,6 +249,7 @@ func elsewhere(t *testing.T) string {
 func TestListStaysOnHostAndEnds(t *testing.T) {
 	f := newFake(t)
 	route := "GET " + pr7 + "/comments"
+	f.on("GET "+pr7, 200, `{"id":7,"state":"OPEN","author":{"uuid":"{me}"}}`)
 	f.on(route, 200, `{"values":[],"next":"`+elsewhere(t)+`/2"}`)
 	_, err := f.HumanComments(f.dir, 7, time.Time{})
 	wantErr(t, err, "outside the API")

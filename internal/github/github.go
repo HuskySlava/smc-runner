@@ -95,15 +95,22 @@ func (g GH) MarkReady(dir string, number int) error {
 	return err
 }
 
-// HumanComments returns comments, inline review comments and review bodies
-// created after since, minus the tool's own.
+// HumanComments returns my comments, inline review comments and review bodies
+// created after since, minus the tool's own. Other people's are ignored.
 func (g GH) HumanComments(dir string, number int, since time.Time) ([]codehost.Comment, error) {
+	me, err := g.run(dir, "", "api", "user", "--jq", ".login")
+	if err != nil {
+		return nil, err
+	}
+	if me = strings.TrimSpace(me); me == "" {
+		return nil, fmt.Errorf("gh did not say who is logged in")
+	}
 	n := strconv.Itoa(number)
 	var all []codehost.Comment
 	for _, q := range []struct{ path, jq string }{
-		{"repos/{owner}/{repo}/issues/" + n + "/comments", `.[] | {body, created_at, html_url}`},
-		{"repos/{owner}/{repo}/pulls/" + n + "/comments", `.[] | {body, path, line, created_at, html_url}`},
-		{"repos/{owner}/{repo}/pulls/" + n + "/reviews", `.[] | select(.body != "") | {body, created_at: .submitted_at, html_url}`},
+		{"repos/{owner}/{repo}/issues/" + n + "/comments", `.[] | {author: .user.login, body, created_at, html_url}`},
+		{"repos/{owner}/{repo}/pulls/" + n + "/comments", `.[] | {author: .user.login, body, path, line, created_at, html_url}`},
+		{"repos/{owner}/{repo}/pulls/" + n + "/reviews", `.[] | select(.body != "") | {author: .user.login, body, created_at: .submitted_at, html_url}`},
 	} {
 		out, err := g.run(dir, "", "api", "--paginate", q.path, "--jq", q.jq)
 		if err != nil {
@@ -115,7 +122,7 @@ func (g GH) HumanComments(dir string, number int, since time.Time) ([]codehost.C
 		}
 		all = append(all, cs...)
 	}
-	return codehost.FilterHuman(all, since), nil
+	return codehost.FilterHuman(all, me, since), nil
 }
 
 func (g GH) Mergeable(dir string, number int) (bool, string, error) {

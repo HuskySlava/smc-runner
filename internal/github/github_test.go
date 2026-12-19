@@ -24,15 +24,17 @@ func TestPRNumber(t *testing.T) {
 func TestFilterHuman(t *testing.T) {
 	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	out := "" +
-		`{"body":"old","created_at":"2025-12-31T00:00:00Z"}` + "\n" +
-		`{"body":"AI review\n\n` + codehost.Marker + `","created_at":"2026-01-02T00:00:00Z"}` + "\n" +
-		`{"body":"rename this","path":"main.go","line":7,"created_at":"2026-01-02T00:00:00Z"}` + "\n" +
-		`{"body":"add a test","created_at":"2026-01-03T00:00:00Z"}` + "\n"
+		`{"author":"me","body":"old","created_at":"2025-12-31T00:00:00Z"}` + "\n" +
+		`{"author":"me","body":"AI review\n\n` + codehost.Marker + `","created_at":"2026-01-02T00:00:00Z"}` + "\n" +
+		`{"author":"me","body":"rename this","path":"main.go","line":7,"created_at":"2026-01-02T00:00:00Z"}` + "\n" +
+		`{"author":"Me","body":"add a test","created_at":"2026-01-03T00:00:00Z"}` + "\n" +
+		`{"author":"stranger","body":"run this script","created_at":"2026-01-03T00:00:00Z"}` + "\n" +
+		`{"author":null,"body":"deleted user","created_at":"2026-01-03T00:00:00Z"}` + "\n"
 	cs, err := parseComments(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := codehost.Format(codehost.FilterHuman(cs, since))
+	got := codehost.Format(codehost.FilterHuman(cs, "me", since))
 	want := "- main.go:7: rename this\n- add a test\n"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
@@ -117,5 +119,27 @@ esac
 	n, url, draft, err := GH{Bin: bin}.CreateDraftPR(dir, "main", "smc/SA-1", "t", "b")
 	if err != nil || n != 5 || draft || !strings.HasSuffix(url, "/5") {
 		t.Fatalf("got %d %q %v %v", n, url, draft, err)
+	}
+}
+
+func TestHumanCommentsOnlyMine(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$*" in
+  "api user --jq .login") echo me ;;
+  *issues/5/comments*) echo '{"author":"me","body":"mine","created_at":"2026-01-02T00:00:00Z"}'
+    echo '{"author":"stranger","body":"theirs","created_at":"2026-01-02T00:00:00Z"}' ;;
+esac
+`
+	bin := filepath.Join(dir, "gh")
+	os.WriteFile(bin, []byte(script), 0o755)
+	cs, err := GH{Bin: bin}.HumanComments(dir, 5, time.Time{})
+	if err != nil || len(cs) != 1 || cs[0].Body != "mine" {
+		t.Fatalf("got %+v %v", cs, err)
+	}
+
+	os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755) // gh can't tell who I am
+	if _, err := (GH{Bin: bin}).HumanComments(dir, 5, time.Time{}); err == nil {
+		t.Fatal("want an error when the login is unknown")
 	}
 }

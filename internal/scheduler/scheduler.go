@@ -17,6 +17,7 @@ import (
 
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
+	"smc-runner/internal/jira"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
@@ -40,7 +41,8 @@ type Project struct {
 	cancels  map[string]context.CancelFunc
 	stopped  chan struct{} // closed and replaced whenever a task stops
 	process  int64         // this run's row in the store while tracked, else 0
-	jiraBusy bool          // refreshJira is reading issues
+	jiraBusy bool          // a pass over the Jira issues is running
+	jiraWait map[string]jiraWait
 	jiraURL  string
 	now      func() time.Time
 	onChange func(project string) // nil = nobody listens
@@ -48,6 +50,13 @@ type Project struct {
 	log      *ring
 	wake     chan struct{}
 	wg       sync.WaitGroup
+}
+
+// jiraWait is why an issue's move failed and when to try again. It is not
+// saved: after a restart the move is simply due.
+type jiraWait struct {
+	next time.Time
+	err  string
 }
 
 // TaskView is a task as the UI sees it.
@@ -117,6 +126,7 @@ func Open(dir string, sh Shared) (*Project, error) {
 		Cfg:      cfg,
 		Store:    st,
 		jiraURL:  sh.JiraURL,
+		jiraWait: map[string]jiraWait{},
 		now:      sh.Now,
 		onChange: sh.Changed,
 		seen:     map[string]string{},
@@ -201,9 +211,9 @@ func (p *Project) Run(ctx context.Context) {
 func (p *Project) Tick(ctx context.Context) {
 	p.reload()
 	p.mu.Lock()
-	tasks := p.tasks
+	tasks, loadOK := p.tasks, p.loadErr == nil
 	p.mu.Unlock()
-	p.refreshJira(ctx, tasks)
+	p.refreshJira(ctx, tasks, loadOK)
 
 	for _, t := range tasks {
 		if ctx.Err() != nil {
@@ -258,15 +268,17 @@ func (p *Project) Tick(ctx context.Context) {
 	}
 }
 
-// refreshJira looks again at the issues that are due, in the background: a
-// slow Jira must not hold up the loop. The next pass acts on what it saw.
-func (p *Project) refreshJira(ctx context.Context, tasks []*task.Task) {
-	p.mu.Lock()
-	busy, problems := p.jiraBusy, p.problems
-	p.mu.Unlock()
-	if busy {
+// refreshJira moves the issues that have a move due and looks again at those
+// due for a check, in the background: a slow Jira must not hold up the loop.
+// The next pass acts on what it saw.
+func (p *Project) refreshJira(ctx context.Context, tasks []*task.Task, loadOK bool) {
+	if !p.lockJira() {
 		return
 	}
+	p.mu.Lock()
+	problems := p.problems
+	p.mu.Unlock()
+	moves := p.dueMoves(tasks, loadOK, false)
 	var due []*task.Task
 	for _, t := range tasks {
 		if t.Jira == "" || problems[t.ID] != "" {
@@ -286,15 +298,16 @@ func (p *Project) refreshJira(ctx context.Context, tasks []*task.Task) {
 			due = append(due, t)
 		}
 	}
-	if len(due) == 0 {
+	if len(moves) == 0 && len(due) == 0 {
+		p.unlockJira()
 		return
 	}
-	p.mu.Lock()
-	p.jiraBusy = true
-	p.mu.Unlock()
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
+		for _, key := range moves {
+			p.moveJira(ctx, key)
+		}
 		failed := false
 		for _, t := range due {
 			if cur := p.lookup(t.ID); cur == nil || cur.Jira != t.Jira {
@@ -308,13 +321,97 @@ func (p *Project) refreshJira(ctx context.Context, tasks []*task.Task) {
 				p.log.add(fmt.Sprintf("%s: error: %v", t.ID, err))
 			}
 		}
-		p.mu.Lock()
-		p.jiraBusy = false
-		p.mu.Unlock()
+		p.unlockJira()
 		if !failed { // else the same checks are still due: leave them to the next tick
 			p.Wake()
 		}
 	}()
+}
+
+// MoveJira moves the issues that have a move due and waits for Jira. It is for
+// callers that don't use Run. force ignores the wait after a failed try.
+func (p *Project) MoveJira(ctx context.Context, force bool) {
+	if !p.lockJira() {
+		return
+	}
+	defer p.unlockJira()
+	tasks, err := p.loadTasks()
+	for _, key := range p.dueMoves(tasks, err == nil, force) {
+		p.moveJira(ctx, key)
+	}
+}
+
+// lockJira starts a pass over the Jira issues, unless one is running.
+func (p *Project) lockJira() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.jiraBusy {
+		return false
+	}
+	p.jiraBusy = true
+	return true
+}
+
+func (p *Project) unlockJira() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.jiraBusy = false
+}
+
+// dueMoves returns the keys of the issues that have a move to make now.
+func (p *Project) dueMoves(tasks []*task.Task, loadOK, force bool) []string {
+	var keys []string
+	seen := map[string]bool{"": true} // no link
+	for _, t := range tasks {
+		if seen[t.Jira] {
+			continue
+		}
+		seen[t.Jira] = true
+		p.mu.Lock()
+		next := p.jiraWait[t.Jira].next
+		p.mu.Unlock()
+		if !force && p.now().Before(next) {
+			continue
+		}
+		m, err := p.Engine.NextJiraMove(t.Jira, tasks, loadOK)
+		switch {
+		case err != nil:
+			p.log.add("error: " + err.Error())
+		case m != nil:
+			keys = append(keys, t.Jira)
+		default: // a move that waited may not be needed any more
+			p.mu.Lock()
+			delete(p.jiraWait, t.Jira)
+			p.mu.Unlock()
+		}
+	}
+	return keys
+}
+
+// moveJira makes the moves due for one issue. If one fails, it waits for the
+// next try.
+func (p *Project) moveJira(ctx context.Context, key string) {
+	tasks, loadErr := p.loadTasks() // as they are now: the issues before this one can take a while
+	err := p.Engine.MoveJira(ctx, key, tasks, loadErr == nil)
+	if err != nil && ctx.Err() != nil {
+		return
+	}
+	p.mu.Lock()
+	_, told := p.jiraWait[key]
+	if err == nil {
+		delete(p.jiraWait, key)
+	} else {
+		wait := pipeline.JiraEvery
+		if errors.Is(err, jira.ErrUnavailable) {
+			wait = pipeline.JiraRetry
+		}
+		p.jiraWait[key] = jiraWait{next: p.now().Add(wait), err: err.Error()}
+	}
+	p.mu.Unlock()
+	p.changed() // the issue's status, or the note that the move waits
+	if err != nil && !told {
+		p.Engine.Out.Write([]byte(fmt.Sprintf("%s jira %s: the move is waiting, smc will try again: %v\n", time.Now().Format("15:04:05"), key, err)))
+	}
 }
 
 func (p *Project) runnable(t *task.Task, s *state.Task, jc *state.JiraCheck) bool {
@@ -379,9 +476,13 @@ func (p *Project) start(ctx context.Context, t *task.Task) {
 	}()
 }
 
+func (p *Project) loadTasks() ([]*task.Task, error) {
+	return task.LoadDir(filepath.Join(config.SMCDir(p.Cfg.Dir), "tasks"))
+}
+
 // reload re-reads the task files and checks the graph.
 func (p *Project) reload() {
-	tasks, err := task.LoadDir(filepath.Join(config.SMCDir(p.Cfg.Dir), "tasks"))
+	tasks, err := p.loadTasks()
 	byID := map[string]*task.Task{}
 	for _, t := range tasks {
 		byID[t.ID] = t
@@ -556,6 +657,12 @@ func (p *Project) viewJira(v *TaskView) []string {
 	}
 	if why := pipeline.JiraErrorLate(t, s, jc); why != "" {
 		notes = append(notes, "can't read Jira: "+why+"; its status may be old")
+	}
+	p.mu.Lock()
+	why := p.jiraWait[t.Jira].err
+	p.mu.Unlock()
+	if why != "" && s.Stage > 0 && s.State != state.Cancelled {
+		notes = append(notes, "Jira move is waiting, trying again by itself: "+why)
 	}
 	return notes
 }

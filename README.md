@@ -9,6 +9,7 @@ Tasks that don't block each other run in parallel. A task's plan is written once
 
 ```sh
 make build                        # → bin/smc (Go 1.25+)
+make install                      # → ~/go/bin/smc, to run it from any folder
 brew install gh && gh auth login  # for repos on GitHub: PRs go through gh
 ```
 
@@ -36,7 +37,7 @@ projects:
 
 ### Jira (optional)
 
-Lets a task link to a Jira issue, so the AI gets the issue's title and description. smc only reads Jira. Jira Cloud only.
+Lets a task link to a Jira issue, so the AI gets the issue's title and description, and [moves the issue](#moving-the-issue) as the task moves. Jira Cloud only.
 
 1. Create an API token at [id.atlassian.com](https://id.atlassian.com) > Security.
 2. Export it in the shell or service that runs smc: `export SMC_JIRA_TOKEN=...`. Don't put it in a config file; smc won't read it from there.
@@ -52,9 +53,30 @@ smc jira add CT-123 --repo backend   # writes .smc/tasks/CT-123.md
 `--repo` can be left out if the project has one repo; `--project <dir>` picks another project folder. Or add `jira: CT-123` to the header of any task file. A linked task may have an empty body. If the body and the issue disagree, the AI is told that the task file wins.
 
 - **When it's read:** when planning starts. Every later step uses that saved copy.
-- **Edits in Jira:** smc looks again about every 5 minutes. If the title or description changed and the task isn't coded yet, it is re-planned; after that, the task page only shows a note. The page also shows the issue's status until the task is merged. (`smc run <project> <task>` reads the issue only when it plans.)
+- **Edits in Jira:** smc looks again about every 5 minutes. If the title or description changed and the task isn't coded yet, it is re-planned; after that, the task page only shows a note. The page also shows the issue's status until the task is merged. (`smc run <project> <task>` looks for edits only when it plans.)
 - **Jira is down:** a task that isn't planned yet waits and tries again by itself. Planned tasks carry on with the saved copy.
 - **Anything you must fix** (no config, bad token, wrong key, no access): a task that isn't coded yet goes to "needs you" with the reason. Fix it, then retry. Changes to the `jira:` block work right away, but a new `SMC_JIRA_TOKEN` needs an smc restart before you retry.
+
+#### Moving the issue
+
+smc moves the linked issue at three points. The statuses are set per project, in `project.yaml`. These are the defaults:
+
+```yaml
+jira:
+  start_status: In Progress   # when coding starts (not planning)
+  review_status: In Review    # when the AI review approved the PR, also if you skip your own gate
+  merged_status: "off"        # after the merge
+```
+
+Use your board's status names (upper or lower case doesn't matter), or `"off"` for no move. Restart smc after a change. Turning a move on later doesn't move the issues of tasks that already passed that point.
+
+**The token acts as you, so the moves show up in Jira under your name.**
+
+- **Once per task:** fix rounds, declines, retries and restarts never move the issue again.
+- **Never back:** the start move only happens from a "to do" kind of status, and the review move never from a "done" kind. smc can't tell the order of the statuses in between: an issue you already put in "QA", say, goes to "In Review".
+- **Several tasks on one issue** (in the same project, one per repo): it moves to the start status when the first one starts coding, to the review status when all got that far, and to the merged status when all are merged. Cancelled tasks don't count. While a task file can't be read, the last two wait.
+- **The board doesn't allow the move:** the task page shows a warning with the statuses the issue can move to. smc doesn't try again, so move it by hand.
+- **Jira is down or can't be read:** the task carries on and its page shows a note. smc keeps trying, also after a restart.
 
 ### Bitbucket Cloud
 
@@ -124,6 +146,8 @@ smc run <project>            # one project, in the terminal
 smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal approvals
 ```
 
+On a public repo, plans (in the PR description) and AI reviews (PR comments) are public too.
+
 On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports. Pages update by themselves as soon as something happens. The top bar says "live" while that works, and "reconnecting" while the page can't reach smc; it catches up by itself once smc is back.
 
 A project's page shows a gantt with one row per task, including its Jira and PR links. Left of the "now" line is what the task did, right of it what it is doing, whether it needs you, or what it waits for before it starts. Hover over a bar for its times, and zoom to the last 1h, 6h, 24h or everything. A grey band is time when smc wasn't running.
@@ -133,6 +157,8 @@ When you decline, your note wins over the step's default rules and is read liter
 `project.yaml` sets the checks per repo, the commit format (`{id} - {title} - {summary}`), retry limits, the model per step, and `approvals: {plan: auto, code: auto}` to skip your gates.
 
 Stop with Ctrl-C at any time. Running it again continues where it stopped.
+
+`smc version` shows which commit you run. To go back to an older one: `git checkout <commit> && make install`. If a newer smc changed the format of a project's `state.db`, an older one refuses to open that project instead of damaging it.
 
 ## Notifications
 
@@ -151,5 +177,6 @@ What already waits for you when smc starts is not repeated.
 
 - Plan and review steps can only read. The coding step can edit only inside its task's worktree, and can run only the repo's check commands.
 - `ANTHROPIC_API_KEY` is never passed to Claude Code, so work is billed to your subscription. A run stops if it starts using usage credits.
+- Only your own PR comments reach the AI: on GitHub those of your `gh` login, on Bitbucket those of the account that opened the PR. Other people's are ignored, so strangers can't steer it on a public repo.
 - `SMC_JIRA_TOKEN` and `SMC_BITBUCKET_TOKEN` are never read from a file, and never passed to Claude Code, the repo's checks, `git` (so its hooks don't see them) or `gh`.
 - The page listens on localhost only, and its forms need a per-run token.

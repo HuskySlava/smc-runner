@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"smc-runner/internal/jira"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/secret"
+	"smc-runner/internal/state"
 	"smc-runner/internal/task"
 	"smc-runner/internal/web"
 )
@@ -169,8 +171,9 @@ func TestJiraIssue(t *testing.T) {
 	}
 }
 
-// fakeJira answers with one title, or err.
+// fakeJira answers with one title, or err. It can't move issues.
 type fakeJira struct {
+	jira.Client
 	title string
 	err   error
 	reads int
@@ -182,6 +185,50 @@ func (f *fakeJira) Issue(_ context.Context, key string) (*jira.Issue, error) {
 		return nil, f.err
 	}
 	return &jira.Issue{Key: key, Summary: f.title}, nil
+}
+
+// movingJira has one issue that can move anywhere.
+type movingJira struct {
+	jira.Client
+	mu     sync.Mutex
+	status jira.Status
+}
+
+func (f *movingJira) Issue(_ context.Context, key string) (*jira.Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &jira.Issue{Key: key, Summary: "T", Status: f.status}, nil
+}
+
+func (f *movingJira) Move(_ context.Context, _, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status = jira.Status{Name: status, Category: "indeterminate"}
+	return nil
+}
+
+// `smc run` on one task ends right after the merge: that move must still happen.
+func TestRunMovesJiraBeforeItEnds(t *testing.T) {
+	dir := newProject(t, "repos:\n  app: {host: github}\njira: {merged_status: Released}\n", nil)
+	os.WriteFile(filepath.Join(config.SMCDir(dir), "tasks", "J.md"), []byte("---\nid: J\ntitle: T\nrepo: app\njira: CT-1\n---\n"), 0o644)
+	fj := &movingJira{status: jira.Status{Name: "To Do", Category: "new"}}
+	sp, err := scheduler.Open(dir, scheduler.Shared{Jira: fj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+	stop := moveJira(context.Background(), sp)
+	s := &state.Task{ID: "J", State: state.Done}
+	for _, stage := range []int{state.StageCoding, state.StageReview, state.StageMerged} {
+		s.Reach(stage)
+	}
+	if err := sp.Store.Put(s); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	if fj.status.Name != "Released" {
+		t.Fatalf("status %q", fj.status.Name)
+	}
 }
 
 func TestJiraAdd(t *testing.T) {

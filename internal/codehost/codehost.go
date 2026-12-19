@@ -24,6 +24,7 @@ const (
 
 // Comment is a PR comment from me.
 type Comment struct {
+	Author    string    `json:"author"` // login or account id, as the host names it
 	Body      string    `json:"body"`
 	Path      string    `json:"path"` // set for inline review comments
 	Line      int       `json:"line"`
@@ -124,11 +125,13 @@ func split(origin string) (host, path string) {
 	return host[strings.LastIndex(host, "@")+1:], path
 }
 
-// FilterHuman drops the tool's own comments and those not after since.
-func FilterHuman(cs []Comment, since time.Time) []Comment {
+// FilterHuman keeps only my own comments made after since, minus the tool's.
+// They reach the coding AI as orders from the task's owner, and others can
+// comment too (on a public repo, anyone).
+func FilterHuman(cs []Comment, me string, since time.Time) []Comment {
 	var out []Comment
 	for _, c := range cs {
-		if strings.Contains(c.Body, Marker) || !c.CreatedAt.After(since) {
+		if !strings.EqualFold(c.Author, me) || strings.Contains(c.Body, Marker) || !c.CreatedAt.After(since) {
 			continue
 		}
 		out = append(out, c)

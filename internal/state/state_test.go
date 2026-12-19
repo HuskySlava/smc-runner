@@ -2,7 +2,9 @@ package state
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -101,6 +103,86 @@ func TestJiraChecks(t *testing.T) {
 	want(reset, "two", "")
 	put(reset.Add(time.Second), "three", "down")
 	want(reset.Add(time.Second), "three", "down")
+}
+
+func TestStages(t *testing.T) {
+	tk := &Task{State: Planning}
+	if tk.Got(StageCoding) || tk.Triggers(StageCoding) {
+		t.Fatal("planning is not a milestone")
+	}
+	tk.Reach(StageCoding)
+	tk.Reach(StageReview)
+	tk.Reach(StageCoding) // never goes back
+	tk.State = Coding     // sent back for fixes
+	if !tk.Got(StageReview) || tk.Got(StageMerged) || !tk.Triggers(StageCoding) || !tk.Triggers(StageReview) || tk.Triggers(StageMerged) {
+		t.Fatalf("got %+v", tk)
+	}
+
+	// From before milestones were saved: the state tells, but triggers nothing.
+	for _, c := range []struct {
+		state, stuckFrom string
+		stage            int
+	}{
+		{New, "", 0}, {PlanApproved, "", 0}, {Coding, "", 1}, {Checks, "", 1}, {CodeReview, "", 1},
+		{CodeApproval, "", 2}, {Merging, "", 2}, {Done, "", 3},
+		{NeedsMe, Planning, 0}, {NeedsMe, Coding, 1}, {NeedsMe, Merging, 2},
+	} {
+		tk := &Task{State: c.state, StuckFrom: c.stuckFrom}
+		for stage := StageCoding; stage <= StageMerged; stage++ {
+			if tk.Got(stage) != (stage <= c.stage) || tk.Triggers(stage) {
+				t.Errorf("%s from %q: wrong at stage %d", c.state, c.stuckFrom, stage)
+			}
+		}
+	}
+	old := &Task{State: Merging}
+	old.Reach(StageMerged)
+	if old.Triggers(StageCoding) || old.Triggers(StageReview) || !old.Triggers(StageMerged) {
+		t.Fatalf("only the merge is new: %+v", old)
+	}
+}
+
+func TestJiraMoves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	both := []string{"A", "B"}
+	check(s.TryJiraMove([]string{"A"}, StageCoding, "Backlog"))
+	check(s.TryJiraMove(both, StageCoding, "To Do"))
+	check(s.TryJiraMove([]string{"A"}, StageReview, "In Progress"))
+	signals := 0
+	s.OnChange = func() { signals++ }
+	check(s.FinishJiraMove(both, StageCoding, "moved"))
+	if signals != 1 {
+		t.Fatalf("%d signals for the new events, want 1", signals)
+	}
+	check(s.FinishJiraMove(both, StageCoding, "again"))
+	check(s.TryJiraMove(both, StageCoding, "Other"))
+	check(s.FinishJiraMove([]string{"B"}, StageMerged, ""))
+	s.Close()
+
+	s, err = Open(path)
+	check(err)
+	defer s.Close()
+	m, err := s.JiraMoves()
+	check(err)
+	if len(m) != 2 || len(m["A"]) != 2 || len(m["B"]) != 2 ||
+		m["A"][StageCoding] != (JiraMove{From: "To Do", Done: true}) || m["B"][StageCoding] != (JiraMove{From: "To Do", Done: true}) ||
+		m["A"][StageReview] != (JiraMove{From: "In Progress"}) || m["B"][StageMerged] != (JiraMove{Done: true}) {
+		t.Fatalf("got %+v", m)
+	}
+	for _, id := range both {
+		if ev, _ := s.AllEvents(id); len(ev) != 1 || ev[0].Kind != "jira" || ev[0].Detail != "moved" {
+			t.Fatalf("%s: events %+v", id, ev)
+		}
+	}
 }
 
 func TestRunsAndEvents(t *testing.T) {
@@ -213,5 +295,55 @@ func TestOpenOldStore(t *testing.T) {
 	}
 	if _, err := s.StartProcess(time.Now()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func userVersion(t *testing.T, s *Store) int {
+	t.Helper()
+	var v int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestOpenRefusesNewerData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := userVersion(t, s); v != DataVersion {
+		t.Fatalf("new database has version %d", v)
+	}
+	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, DataVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for range 2 { // the refusal must not restamp it
+		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "newer smc") {
+			t.Fatalf("want a newer-data error, got %v", err)
+		}
+	}
+}
+
+func TestOpenStampsUnversionedData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Put(&Task{ID: "SA-1", State: Coding, PRNumber: 7})
+	if _, err := s.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Get("SA-1")
+	if err != nil || got.State != Coding || got.PRNumber != 7 || userVersion(t, s) != DataVersion {
+		t.Fatalf("got %+v, version %d, %v", got, userVersion(t, s), err)
 	}
 }
