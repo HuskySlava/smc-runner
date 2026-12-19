@@ -238,7 +238,7 @@ type projectData struct {
 	Counts    counts
 	Usage     usageData
 	Banners   []banner
-	Gantt    ganttData
+	Gantt     ganttData
 	Approvals string
 }
 
