@@ -157,7 +157,12 @@ func TestJiraMoves(t *testing.T) {
 	check(s.TryJiraMove([]string{"A"}, StageCoding, "Backlog"))
 	check(s.TryJiraMove(both, StageCoding, "To Do"))
 	check(s.TryJiraMove([]string{"A"}, StageReview, "In Progress"))
+	signals := 0
+	s.OnChange = func() { signals++ }
 	check(s.FinishJiraMove(both, StageCoding, "moved"))
+	if signals != 1 {
+		t.Fatalf("%d signals for the new events, want 1", signals)
+	}
 	check(s.FinishJiraMove(both, StageCoding, "again"))
 	check(s.TryJiraMove(both, StageCoding, "Other"))
 	check(s.FinishJiraMove([]string{"B"}, StageMerged, ""))

@@ -435,6 +435,24 @@ func TestPauseAnnouncedAgainWhenMuchLater(t *testing.T) {
 	}
 }
 
+func TestUsageOnChange(t *testing.T) {
+	u := &Usage{}
+	n := 0
+	u.OnChange = func() {
+		u.Snapshot() // must not deadlock
+		n++
+	}
+	for i, change := range []func(){
+		func() { u.update(&claude.RateLimitInfo{}, time.Now()) },
+		func() { u.recordHit(LimitHit{Why: "limit hit"}) },
+		u.clear,
+	} {
+		if change(); n != i+1 {
+			t.Fatalf("change %d: %d calls", i, n)
+		}
+	}
+}
+
 func TestNeedsMeAt(t *testing.T) {
 	v := newEnv(t, nil)
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -577,19 +595,31 @@ func TestSlotWaitIsSaved(t *testing.T) {
 	if err := slot.acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// The store signals the start and the end of the wait themselves, not just
+	// the changes after them.
+	var started, ended, endedInTime atomic.Bool
+	v.e.Store.OnChange = func() {
+		if ws, _ := v.e.Store.Waits("SA-1"); len(ws) > 0 {
+			started.Store(true)
+			ended.Store(!ws[0].End.IsZero())
+		}
+	}
+	v.fc.byStep["plan"] = func(claude.Step, int) *claude.Result {
+		endedInTime.Store(ended.Load())
+		return &claude.Result{Text: "plan"}
+	}
 	done := make(chan error, 1)
 	go func() {
 		_, err := v.e.Advance(context.Background(), v.t)
 		done <- err
 	}()
 
-	var ws []state.Wait
-	for deadline := time.Now().Add(10 * time.Second); len(ws) == 0; time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(10 * time.Second); !started.Load(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("no wait saved while the slot is taken")
+			t.Fatal("no wait signalled while the slot is taken")
 		}
-		ws, _ = v.e.Store.Waits("SA-1")
 	}
+	ws, _ := v.e.Store.Waits("SA-1")
 	if ws[0].Why != "for a free slot" || !ws[0].End.IsZero() {
 		t.Fatalf("want an open wait, got %+v", ws[0])
 	}
@@ -597,6 +627,9 @@ func TestSlotWaitIsSaved(t *testing.T) {
 	slot.release()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	if !endedInTime.Load() {
+		t.Fatal("the end of the wait was not signalled")
 	}
 	ws, _ = v.e.Store.Waits("SA-1") // the review got its slot at once: nothing saved
 	if len(ws) != 1 || ws[0].End.Sub(ws[0].Start) != 10*time.Minute {

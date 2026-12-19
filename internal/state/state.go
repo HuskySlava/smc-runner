@@ -192,7 +192,21 @@ type Process struct {
 	Start, Seen time.Time // Seen is kept fresh while it runs
 }
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	// OnChange, if set, is called after a change a page could show. Set it
+	// before use. The process heartbeat doesn't count.
+	OnChange func()
+
+	db *sql.DB
+}
+
+// changed calls OnChange unless the write failed, and returns err.
+func (s *Store) changed(err error) error {
+	if err == nil && s.OnChange != nil {
+		s.OnChange()
+	}
+	return err
+}
 
 // DataVersion is the format of state.db, kept in its user_version. Bump it
 // when an older smc would misread the data or lose some of it by saving: a
@@ -277,7 +291,7 @@ func (s *Store) Put(t *Task) error {
 	_, err = s.db.Exec(`INSERT INTO tasks (id, data, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
 		t.ID, string(b), now())
-	return err
+	return s.changed(err)
 }
 
 // List returns all known task states.
@@ -307,7 +321,7 @@ func (s *Store) AddRun(r Run) error {
 		input_tokens, output_tokens, duration_ms, log_path, started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.TaskID, r.Step, r.SessionID, r.Subtype, r.IsError, r.CostUSD, r.Turns,
 		r.InputTokens, r.OutputTokens, r.DurationMS, r.LogPath, r.StartedAt.UTC().Format(time.RFC3339))
-	return err
+	return s.changed(err)
 }
 
 // Runs returns a task's runs, oldest first.
@@ -335,7 +349,7 @@ func (s *Store) Runs(taskID string) ([]Run, error) {
 // Event records something that happened to a task.
 func (s *Store) Event(taskID, kind, detail string) error {
 	_, err := s.db.Exec(`INSERT INTO events (task_id, at, kind, detail) VALUES (?,?,?,?)`, taskID, now(), kind, detail)
-	return err
+	return s.changed(err)
 }
 
 // Decide records my decision at a gate, replacing an earlier one.
@@ -343,7 +357,7 @@ func (s *Store) Decide(d Decision) error {
 	_, err := s.db.Exec(`INSERT INTO decisions (task_id, gate, approve, message, at) VALUES (?,?,?,?,?)
 		ON CONFLICT(task_id, gate) DO UPDATE SET approve = excluded.approve, message = excluded.message, at = excluded.at`,
 		d.TaskID, d.Gate, d.Approve, d.Message, now())
-	return err
+	return s.changed(err)
 }
 
 // HasDecision reports whether a decision waits at the gate, without taking it.
@@ -390,7 +404,7 @@ func (s *Store) TakeDecision(taskID, gate string) (*Decision, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return d, err
+	return d, s.changed(err)
 }
 
 // JiraCheck returns the latest look at the task's Jira issue, or an empty one.
@@ -475,7 +489,7 @@ func (s *Store) TryJiraMove(ids []string, stage int, from string) error {
 // FinishJiraMove marks the move as done for good, with an event on each task
 // unless event is empty.
 func (s *Store) FinishJiraMove(ids []string, stage int, event string) error {
-	return s.inTx(func(tx *sql.Tx) error {
+	return s.changed(s.inTx(func(tx *sql.Tx) error {
 		for _, id := range ids {
 			res, err := tx.Exec(`INSERT INTO jira_moves (task_id, stage, done) VALUES (?,?,1)
 				ON CONFLICT(task_id, stage) DO UPDATE SET done = 1 WHERE done = 0`, id, stage)
@@ -492,7 +506,7 @@ func (s *Store) FinishJiraMove(ids []string, stage int, event string) error {
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 func (s *Store) inTx(f func(*sql.Tx) error) error {
@@ -509,19 +523,20 @@ func (s *Store) inTx(f func(*sql.Tx) error) error {
 
 // StartWait records that a task started waiting and returns the wait's id.
 func (s *Store) StartWait(taskID, why string, at time.Time) (int64, error) {
-	return s.insert(`INSERT INTO waits (task_id, why, started_at) VALUES (?,?,?)`, taskID, why, stamp(at))
+	id, err := s.insert(`INSERT INTO waits (task_id, why, started_at) VALUES (?,?,?)`, taskID, why, stamp(at))
+	return id, s.changed(err)
 }
 
 // EndWait records that the wait is over.
 func (s *Store) EndWait(id int64, at time.Time) error {
 	_, err := s.db.Exec(`UPDATE waits SET ended_at = ? WHERE id = ?`, stamp(at), id)
-	return err
+	return s.changed(err)
 }
 
 // DropWait forgets a wait too short to matter.
 func (s *Store) DropWait(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM waits WHERE id = ?`, id)
-	return err
+	return s.changed(err)
 }
 
 // Waits returns a task's waits, oldest first.

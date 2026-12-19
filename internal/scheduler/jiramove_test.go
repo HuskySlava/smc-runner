@@ -320,6 +320,33 @@ func TestOldDoneTaskMovesNothing(t *testing.T) {
 	}
 }
 
+// An open page refreshes on a signal, so the last one must come after the
+// change is there to see.
+func TestJiraMoveSignals(t *testing.T) {
+	v := newJiraProject(t, nil)
+	var note, status string // at the last signal
+	v.sh.Changed = func(string) {
+		tv := v.view(t)
+		note, status = tv.Note, tv.Jira.Status
+	}
+	v.reopen(t, "")
+	s := &state.Task{ID: "J", State: state.Coding}
+	s.Reach(state.StageCoding)
+	v.p.Store.Put(s)
+
+	const waits = "Jira move is waiting"
+	v.fj.errs["CT-1"] = errDown
+	v.p.MoveJira(context.Background(), false)
+	if !strings.Contains(note, waits) {
+		t.Fatalf("the wait was not signalled: note %q", note)
+	}
+	delete(v.fj.errs, "CT-1")
+	v.p.MoveJira(context.Background(), true)
+	if status != "In Progress" || strings.Contains(note, waits) {
+		t.Fatalf("the move was not signalled: status %q, note %q", status, note)
+	}
+}
+
 func TestMoveJiraWithoutTick(t *testing.T) {
 	v := newJiraProject(t, nil)
 	s := &state.Task{ID: "J", State: state.Coding}
