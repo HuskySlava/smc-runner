@@ -9,6 +9,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net"
@@ -51,6 +52,7 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /static/", http.FileServerFS(files))
 	mux.HandleFunc("GET /{$}", s.home)
+	mux.HandleFunc("GET /events", s.events)
 	mux.HandleFunc("POST /projects", s.addProject)
 	mux.HandleFunc("GET /p/{proj}", s.project)
 	mux.HandleFunc("GET /p/{proj}/report", s.report)
@@ -126,6 +128,45 @@ func back(w http.ResponseWriter, r *http.Request, url, flash string, err error) 
 		url += sep + "flash=" + template.URLQueryEscaper(flash)
 	}
 	http.Redirect(w, r, url, http.StatusSeeOther)
+}
+
+// ---- live updates ----
+
+// events tells the page that something changed, and in which projects, until
+// the page goes away or smc stops. The page then fetches itself again.
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	// First, so nothing that changes after the page sees the stream open is missed.
+	sub, stop := s.Hub.Signals.Subscribe()
+	defer stop()
+
+	rc := http.NewResponseController(w)
+	send := func(text string) error {
+		// A browser that doesn't read must not keep the stream forever.
+		if err := rc.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		if _, err := w.Write([]byte(text)); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	if send(": connected\n\n") != nil {
+		return
+	}
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-sub.C:
+		}
+		// No projects: something shared changed, such as usage.
+		data, err := json.Marshal(map[string][]string{"projects": sub.Take()})
+		if err != nil || send("event: change\ndata: "+string(data)+"\n\n") != nil {
+			return
+		}
+	}
 }
 
 // ---- home ----

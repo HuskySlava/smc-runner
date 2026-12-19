@@ -41,6 +41,8 @@ h2 { font-size: 15px; margin: 26px 0 10px; }
 .grow { flex: 1; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
+.conn { color: var(--muted); }
+.conn[data-state=down] { color: var(--you); }
 .inbox-link { color: var(--muted); }
 .inbox-link.hot { color: var(--you); font-weight: 600; }
 .title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }

@@ -1,24 +1,29 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"smc-runner/internal/bitbucket"
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
 	"smc-runner/internal/jira"
+	"smc-runner/internal/scheduler"
 	"smc-runner/internal/secret"
 	"smc-runner/internal/task"
+	"smc-runner/internal/web"
 )
 
 // fakeHost only answers Check.
@@ -280,6 +285,46 @@ func TestCheckReportsBadJiraKey(t *testing.T) {
 	err := check(dir, codehost.Hosts{codehost.GitHub: &fakeHost{}})
 	if err == nil || !strings.Contains(err.Error(), `x.md: bad jira key "ct-1"`) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// An open page must not hold up Ctrl-C.
+func TestStreamsEndOnShutdown(t *testing.T) {
+	h, err := (&web.Server{Hub: &scheduler.Hub{}}).Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := newServer(ctx, ln.Addr().String(), h)
+	defer srv.Close()
+	go srv.Serve(ln)
+
+	client := &http.Client{Timeout: 10 * time.Second} // reading the stream too
+	resp, err := client.Get("http://" + ln.Addr().String() + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body := bufio.NewReader(resp.Body)
+	if line, err := body.ReadString('\n'); err != nil || line != ": connected\n" {
+		t.Fatalf("got %q %v", line, err)
+	}
+
+	start := time.Now()
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	if err := srv.Shutdown(shutdown); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	io.Copy(io.Discard, body)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("the stream ended after %s", d)
 	}
 }
 

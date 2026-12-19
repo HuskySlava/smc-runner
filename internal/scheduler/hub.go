@@ -17,6 +17,7 @@ type Hub struct {
 	GlobalPath string
 	Shared     Shared
 	Notices    *Notices // desktop notifications; nil = off
+	Signals    Signals  // something changed, for open web pages
 
 	watched  chan struct{} // closed when watch ends; nil without Notices
 	mu       sync.Mutex
@@ -36,6 +37,10 @@ func (h *Hub) Start(ctx context.Context, dirs []string) {
 	h.done = map[*Project]chan struct{}{}
 	h.errs = map[string]string{}
 	h.mu.Unlock()
+	h.Shared.Changed = h.Signals.Send
+	if h.Shared.Usage != nil {
+		h.Shared.Usage.OnChange = func() { h.Signals.Send("") }
+	}
 	for _, d := range dirs {
 		if _, err := h.open(d); err != nil {
 			h.mu.Lock()
@@ -86,6 +91,7 @@ func (h *Hub) Add(dir string) (*Project, error) {
 	h.mu.Lock()
 	delete(h.errs, abs)
 	h.mu.Unlock()
+	h.Signals.Send(p.Name)
 	if h.GlobalPath != "" {
 		if err := config.AddProject(h.GlobalPath, abs); err != nil {
 			return p, fmt.Errorf("started, but could not save to %s: %w", h.GlobalPath, err)

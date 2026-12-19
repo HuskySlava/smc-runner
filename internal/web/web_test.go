@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -331,6 +333,63 @@ func TestJiraOnTaskPage(t *testing.T) {
 	}
 }
 
+func TestEvents(t *testing.T) {
+	s, h, hub := setup(t)
+	waitState(t, hub, "A", state.PlanApproval)
+	for _, path := range []string{"/", "/p/shop", "/p/shop/report", "/p/shop/t/A"} {
+		if _, body := get(t, h, path); !strings.Contains(body, `id="conn"`) {
+			t.Fatalf("%s has no connection marker:\n%s", path, body)
+		}
+	}
+
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	client := &http.Client{Timeout: 20 * time.Second} // reading the stream too
+	resp, err := client.Get(srv.URL + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); resp.StatusCode != 200 || ct != "text/event-stream" {
+		t.Fatalf("events: %d %s", resp.StatusCode, ct)
+	}
+
+	// Fetch the page only when told to, as the browser does.
+	post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}})
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		data, ok := strings.CutPrefix(sc.Text(), "data: ")
+		if !ok {
+			continue
+		}
+		var change struct{ Projects []string }
+		if err := json.Unmarshal([]byte(data), &change); err != nil || change.Projects == nil {
+			t.Fatalf("%q: %v", data, err)
+		}
+		if !slices.Contains(change.Projects, "shop") {
+			continue
+		}
+		if _, body := get(t, h, "/p/shop/t/A"); strings.Contains(body, "Approve the PR?") {
+			return
+		}
+	}
+	t.Fatalf("the stream ended before the page showed the PR gate: %v", sc.Err())
+}
+
+func TestEventsRefusesOtherHosts(t *testing.T) {
+	h, err := (&Server{Hub: &scheduler.Hub{}}).Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // a stream would not end
+	defer cancel()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "http://evil.example/events", nil).WithContext(ctx))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("got %d", w.Code)
+	}
+}
+
 func TestAddProject(t *testing.T) {
 	s, h, hub := setup(t)
 	w := post(h, "localhost:7777", "/projects", url.Values{"token": {s.token}, "dir": {"/nope/missing"}})
@@ -340,9 +399,19 @@ func TestAddProject(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "shop")
 	os.MkdirAll(config.SMCDir(other), 0o755)
 	os.WriteFile(filepath.Join(config.SMCDir(other), "project.yaml"), []byte("repos: {}\n"), 0o644)
+	sub, stop := hub.Signals.Subscribe()
+	defer stop()
 	w = post(h, "localhost:7777", "/projects", url.Values{"token": {s.token}, "dir": {other}})
 	if loc := w.Header().Get("Location"); !strings.HasPrefix(loc, "/p/shop-2") {
 		t.Fatalf("want redirect to the new project, got %s", loc)
+	}
+	for timeout, told := time.After(10*time.Second), false; !told; {
+		select {
+		case <-sub.C:
+			told = slices.Contains(sub.Take(), "shop-2")
+		case <-timeout:
+			t.Fatal("no signal for the new project")
+		}
 	}
 	_, body := get(t, h, "/p/shop-2")
 	if !strings.Contains(body, `id="gantt-empty">No tasks.`) || !strings.Contains(body, `<section id="gantt" hidden>`) || len(ganttOn(t, body)) != 0 {

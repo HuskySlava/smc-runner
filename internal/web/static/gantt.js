@@ -29,10 +29,12 @@
   } catch (e) { /* storage is blocked: use the default */ }
 
   let data;
+  let now; // the server's time in data, plus the time since we got it
+  let gotAt; // when we got data, by this browser's clock
   const pad = (n) => String(n).padStart(2, "0");
   const clock = (t) => { const d = new Date(t); return pad(d.getHours()) + ":" + pad(d.getMinutes()); };
   const day = (t) => new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
-  const when = (t) => (new Date(t).toDateString() === new Date(data.now).toDateString() ? "" : day(t) + ", ") + clock(t);
+  const when = (t) => (new Date(t).toDateString() === new Date(now).toDateString() ? "" : day(t) + ", ") + clock(t);
   const dur = (t) => {
     if (t < MIN) return "<1m";
     const m = Math.round(t / MIN);
@@ -134,8 +136,8 @@
   function track(t, key, view) {
     const list = [];
     t.bars.forEach((b) => {
-      const end = b.end || data.now;
-      const left = Math.max(b.start, view.from), right = Math.min(end, data.now);
+      const end = b.end || now;
+      const left = Math.max(b.start, view.from), right = Math.min(end, now);
       if (right <= left) return;
       const n = node(key + "bar " + b.kind + " " + b.start, () => {
         const s = el("button");
@@ -170,7 +172,7 @@
 
   function liveLabel(live, key) {
     const n = node(key + "live", () => el("span"));
-    const time = live.since ? " · " + dur(data.now - live.since) : "";
+    const time = live.since ? " · " + dur(now - live.since) : "";
     n.className = "live " + live.style;
     n.title = live.text + time;
     n.style.left = NOW_AT + "%";
@@ -195,19 +197,19 @@
       return n;
     };
     data.off.forEach((o) => {
-      const left = view.x(Math.max(o.start, view.from)), width = view.x(Math.min(o.end || data.now, data.now)) - left;
+      const left = view.x(Math.max(o.start, view.from)), width = view.x(Math.min(o.end || now, now)) - left;
       if (width <= 0) return;
       const n = add("offband", left);
       n.style.width = width + "%";
       if (width > 12) n.append(el("span", "", "smc was off"));
     });
-    const range = (data.now - view.from) / MIN;
+    const range = (now - view.from) / MIN;
     const step = range <= 70 ? 10 : range <= 400 ? 60 : range <= 1800 ? 240 : 1440 * Math.ceil(range / 1440 / 8);
     const d = new Date(view.from);
     // Local dates, so the lines stay on round times when the clocks change.
     for (let i = 0, last = 0; ; i++) {
       const t = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, i * step).getTime();
-      if (t >= data.now) break;
+      if (t >= now) break;
       if (t < view.from || t === last) continue;
       last = t;
       const p = view.x(t);
@@ -223,8 +225,14 @@
 
   let scrolled = false;
 
-  function draw() {
+  function load() {
     data = JSON.parse(byId("gantt-data").textContent);
+    now = data.now;
+    gotAt = Date.now();
+    draw();
+  }
+
+  function draw() {
     byId("gantt").hidden = !data.tasks.length;
     byId("gantt-empty").hidden = !!data.tasks.length;
     document.querySelectorAll("[data-z]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.z === zoom)));
@@ -232,11 +240,11 @@
     let range = zoom * MIN;
     if (!range) {
       const starts = data.tasks.flatMap((t) => t.bars.map((b) => b.start));
-      range = starts.length ? data.now - starts.reduce((a, b) => Math.min(a, b)) + 10 * MIN : 360 * MIN;
+      range = starts.length ? now - starts.reduce((a, b) => Math.min(a, b)) + 10 * MIN : 360 * MIN;
     }
     const view = {
-      from: data.now - range,
-      x: (t) => (1 - (data.now - t) / range) * NOW_AT,
+      from: now - range,
+      x: (t) => (1 - (now - t) / range) * NOW_AT,
       maxStep: data.tasks.reduce((m, t) => Math.max(m, t.next ? t.next.step : 0), 0),
     };
 
@@ -306,6 +314,14 @@
     try { localStorage.setItem(ZOOM_KEY, zoom); } catch (e) { /* not remembered */ }
     draw();
   });
-  document.addEventListener("smc:refresh", draw);
-  draw();
+  document.addEventListener("smc:refresh", load);
+  load();
+
+  // Times and open bars grow by themselves, but only while we are connected:
+  // otherwise we don't know that the work goes on.
+  setInterval(() => {
+    if (document.hidden || byId("conn").dataset.state !== "live") return;
+    now = data.now + Math.max(0, Date.now() - gotAt);
+    draw();
+  }, 5000);
 })();

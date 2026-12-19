@@ -749,6 +749,15 @@ func initProject(dir string) error {
 	return nil
 }
 
+// newServer makes the web server. The context of every request ends with ctx:
+// Shutdown waits for open requests, and event streams don't end by themselves.
+func newServer(ctx context.Context, addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+}
+
 // serve runs every project in the global config in one process, with the
 // web page, until Ctrl-C.
 func serve(cfgPath, addr string) error {
@@ -787,7 +796,7 @@ func serve(cfgPath, addr string) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	srv := newServer(ctx, addr, h)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

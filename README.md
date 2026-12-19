@@ -124,7 +124,7 @@ smc run <project>            # one project, in the terminal
 smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal approvals
 ```
 
-On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports.
+On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports. Pages update by themselves as soon as something happens. The top bar says "live" while that works, and "reconnecting" while the page can't reach smc; it catches up by itself once smc is back.
 
 A project's page shows a gantt with one row per task, including its Jira and PR links. Left of the "now" line is what the task did, right of it what it is doing, whether it needs you, or what it waits for before it starts. Hover over a bar for its times, and zoom to the last 1h, 6h, 24h or everything. A grey band is time when smc wasn't running.
 

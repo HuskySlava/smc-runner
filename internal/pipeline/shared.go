@@ -20,6 +20,10 @@ type Usage struct {
 	OnPause   func(until time.Time) // work pauses; again only if until moves much later
 	OnResume  func()                // the last waiting task went on
 
+	// OnChange, if set, is called after what Snapshot returns changed. Set it
+	// before use. The lock is not held.
+	OnChange func()
+
 	mu     sync.Mutex
 	rate   *claude.RateLimitInfo
 	seenAt time.Time
@@ -46,10 +50,19 @@ type Window struct {
 	ResetsAt    time.Time
 }
 
+// changed calls OnChange. Defer it before taking the lock, so that it runs
+// after unlocking.
+func (u *Usage) changed() {
+	if u.OnChange != nil {
+		u.OnChange()
+	}
+}
+
 func (u *Usage) update(rl *claude.RateLimitInfo, now time.Time) {
 	if u == nil || rl == nil {
 		return
 	}
+	defer u.changed()
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.rate, u.seenAt = rl, now
@@ -97,6 +110,7 @@ func (u *Usage) recordHit(h LimitHit) {
 	if u == nil {
 		return
 	}
+	defer u.changed()
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.hits = append(u.hits, h)
@@ -155,6 +169,7 @@ func (u *Usage) clear() {
 	if u == nil {
 		return
 	}
+	defer u.changed()
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.rate = nil

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -467,6 +468,105 @@ func TestHubSharesGlobalLimit(t *testing.T) {
 	if m := fc.maxSeen.Load(); m > 2 || m < 2 {
 		t.Fatalf("max concurrent AI steps = %d, want 2", m)
 	}
+}
+
+func TestChanged(t *testing.T) {
+	proj, _, sh := newProject(t, "manual", map[string]string{"A": ""})
+	var p *Project
+	var mu sync.Mutex
+	var calls []int // how many tasks were running at each call
+	sh.Changed = func(name string) {
+		if name != "proj" {
+			t.Errorf("changed %q", name)
+		}
+		p.mu.Lock() // must be free
+		n := len(p.running)
+		p.mu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, n)
+	}
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls)
+	}
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if count() != 0 {
+		t.Fatal("opening is not a change")
+	}
+
+	// Without the store's own signals, only the start and the stop are left.
+	p.Store.OnChange = nil
+	p.Tick(context.Background())
+	p.wg.Wait()
+	if !slices.Equal(calls, []int{1, 0}) {
+		t.Fatalf("running at each signal: %v, want the start and the stop", calls)
+	}
+	p.Store.OnChange = p.changed
+	settle(t, p)
+
+	expect := func(what string, want bool, do func() error) {
+		t.Helper()
+		before := count()
+		if err := do(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if got := count() > before; got != want {
+			t.Fatalf("%s: signalled = %v, want %v", what, got, want)
+		}
+	}
+	tick := func() error { p.Tick(context.Background()); return nil }
+	reload := func() error { p.reload(); return nil }
+
+	expect("idle tick", false, tick)
+	expect("heartbeat", false, func() error { return p.Store.SeenProcess(1, time.Now()) })
+	expect("decide", true, func() error { return p.Decide("A", true, "", "") })
+	settle(t, p)
+
+	s, _ := p.Store.Get("A")
+	s.State, s.StuckFrom, s.Reason = state.NeedsMe, state.CodeApproval, "x"
+	p.Store.Put(s)
+	settle(t, p)
+	expect("retry", true, func() error { return p.Retry("A", "") })
+	settle(t, p)
+	expect("cancel", true, func() error { return p.Cancel("A") })
+	settle(t, p)
+
+	// `smc` in a terminal writes to the store from another process.
+	other, err := state.Open(filepath.Join(config.SMCDir(proj), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	for _, st := range []string{state.CodeApproval, state.Cancelled} {
+		s.State = st
+		if err := other.Put(s); err != nil {
+			t.Fatal(err)
+		}
+		expect("tick after "+st+" from a terminal", true, tick)
+		expect("the tick after that", false, tick)
+	}
+
+	file := filepath.Join(config.SMCDir(proj), "tasks", "B.md")
+	writeTask(t, proj, "B", "", "Do B")
+	expect("file added", true, reload)
+	expect("nothing new", false, reload)
+	writeTask(t, proj, "B", "", "Do B differently")
+	expect("file edited", true, reload)
+	os.WriteFile(file, []byte("nope"), 0o644)
+	expect("file broken", true, reload)
+	expect("still broken", false, reload)
+	os.WriteFile(file, []byte("---\nnope"), 0o644)
+	expect("broken in another way", true, reload)
+	writeTask(t, proj, "B", "", "Do B")
+	expect("file fixed", true, reload)
+	os.Remove(file)
+	expect("file removed", true, reload)
 }
 
 func TestActions(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,6 +43,8 @@ type Project struct {
 	jiraBusy bool          // refreshJira is reading issues
 	jiraURL  string
 	now      func() time.Time
+	onChange func(project string) // nil = nobody listens
+	seen     map[string]string    // task id → its state at the last Tick; only Tick uses it
 	log      *ring
 	wake     chan struct{}
 	wg       sync.WaitGroup
@@ -90,6 +93,10 @@ type Shared struct {
 	Out     io.Writer          // progress lines, prefixed with the project name
 	Sleep   func(ctx context.Context, d time.Duration) error
 	Now     func() time.Time // default time.Now
+
+	// Changed, if set, is called when something a page shows changed in the
+	// project. It must not block.
+	Changed func(project string)
 }
 
 // Open loads a project folder and wires its engine.
@@ -106,17 +113,20 @@ func Open(dir string, sh Shared) (*Project, error) {
 		sh.Now = time.Now
 	}
 	p := &Project{
-		Name:    filepath.Base(cfg.Dir),
-		Cfg:     cfg,
-		Store:   st,
-		jiraURL: sh.JiraURL,
-		now:     sh.Now,
-		running: map[string]bool{},
-		cancels: map[string]context.CancelFunc{},
-		stopped: make(chan struct{}),
-		log:     newRing(300),
-		wake:    make(chan struct{}, 1),
+		Name:     filepath.Base(cfg.Dir),
+		Cfg:      cfg,
+		Store:    st,
+		jiraURL:  sh.JiraURL,
+		now:      sh.Now,
+		onChange: sh.Changed,
+		seen:     map[string]string{},
+		running:  map[string]bool{},
+		cancels:  map[string]context.CancelFunc{},
+		stopped:  make(chan struct{}),
+		log:      newRing(300),
+		wake:     make(chan struct{}, 1),
 	}
+	st.OnChange = p.changed
 	e := &pipeline.Engine{
 		Proj: cfg, Store: st, Claude: sh.Claude, Hosts: sh.Hosts, Jira: sh.Jira, Usage: sh.Usage,
 		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep, Now: sh.Now,
@@ -162,6 +172,14 @@ func (p *Project) Wake() {
 	}
 }
 
+// changed says that something a page shows changed. Don't call it with mu held.
+// It reads Name each time: the hub may rename the project after Open.
+func (p *Project) changed() {
+	if p.onChange != nil {
+		p.onChange(p.Name)
+	}
+}
+
 // Run schedules until ctx is done, then waits for running tasks to stop.
 func (p *Project) Run(ctx context.Context) {
 	defer p.Track()()
@@ -202,6 +220,10 @@ func (p *Project) Tick(ctx context.Context) {
 			p.log.add("error: " + err.Error())
 			continue
 		}
+		if last, ok := p.seen[t.ID]; ok && last != s.State {
+			p.changed() // maybe by another process: `smc cancel` in a terminal, say
+		}
+		p.seen[t.ID] = s.State
 		why, err := pipeline.Stale(p.Store, t, s)
 		if err != nil {
 			p.log.add("error: " + err.Error())
@@ -337,6 +359,7 @@ func (p *Project) start(ctx context.Context, t *task.Task) {
 	p.running[t.ID] = true
 	p.cancels[t.ID] = cancel
 	p.mu.Unlock()
+	p.changed()
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -351,6 +374,7 @@ func (p *Project) start(ctx context.Context, t *task.Task) {
 		close(p.stopped)
 		p.stopped = make(chan struct{})
 		p.mu.Unlock()
+		p.changed()
 		p.Wake() // dependents may be able to move now
 	}()
 }
@@ -363,9 +387,22 @@ func (p *Project) reload() {
 		byID[t.ID] = t
 	}
 	problems := Problems(p.Cfg, tasks)
+	same := func(a, b *task.Task) bool { return a.ID == b.ID && a.Hash == b.Hash }
 	p.mu.Lock()
+	first := p.byID == nil
+	changed := !slices.EqualFunc(p.tasks, tasks, same) || errText(p.loadErr) != errText(err)
 	p.tasks, p.byID, p.loadErr, p.problems = tasks, byID, err, problems
 	p.mu.Unlock()
+	if changed && !first {
+		p.changed()
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // Problems maps each task that can't be scheduled to the reason.
