@@ -36,7 +36,7 @@ type Engine struct {
 	Jira   Jira      // nil = not configured
 	Out    io.Writer // progress lines
 	Usage  *Usage    // shared by all projects; nil = no pausing
-	Slots  []Limiter // AI steps wait for a slot in each (global, project)
+	Slots  []Limiter // AI steps wait for a slot in each, in order: the narrowest limit first
 
 	// Lookup finds another task of the project (for blockers). nil = no
 	// dependencies (single-task mode).
@@ -182,7 +182,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 		case errors.As(err, &st):
 			s.StuckFrom, s.State, s.Reason = s.State, state.NeedsMe, st.reason
 		case errors.Is(err, ErrPaused):
-			if err := e.Store.Put(s); err != nil {
+			if cancelled, err := e.save(s); err != nil || cancelled {
 				return s, err
 			}
 			return s, ErrPaused
@@ -195,7 +195,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 				s.NeedsMeAt = e.Now()
 			}
 		}
-		if err := e.Store.Put(s); err != nil {
+		if cancelled, err := e.save(s); err != nil || cancelled {
 			return s, err
 		}
 		if s.State != before {
@@ -216,8 +216,23 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 	}
 }
 
+// save stores s. If the task was cancelled meanwhile by another process (`smc
+// cancel` in a terminal while `smc serve` runs it), that wins: s becomes the
+// stored task and cancelled is true.
+func (e *Engine) save(s *state.Task) (cancelled bool, err error) {
+	cur, err := e.Store.Get(s.ID)
+	if err != nil {
+		return false, err
+	}
+	if cur.State == state.Cancelled {
+		*s = *cur
+		return true, nil
+	}
+	return false, e.Store.Put(s)
+}
+
 // step does one state's work and moves s on. waiting is true at a gate
-// with no decision yet, or while Jira is unreachable.
+// with no decision yet, while blockers hold it, or while Jira is unreachable.
 func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting bool, err error) {
 	switch s.State {
 	case state.New:
@@ -240,7 +255,7 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	case state.Coding:
 		return false, e.code(ctx, t, s)
 	case state.Checks:
-		return false, e.checks(t, s)
+		return false, e.checks(ctx, t, s)
 	case state.CodeReview:
 		return false, e.codeReview(ctx, t, s)
 	case state.CodeApproval:
@@ -338,6 +353,11 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	// First of all: this is saved also when the step gets stuck or waits
 	// below, so Stale doesn't report the same change again.
 	s.TaskHash, s.BlockerPlans = t.Hash, e.blockerPlans(t)
+	// A re-plan waits like the first plan does: a blocker's plan that isn't
+	// approved yet may change again, and each change would re-plan this task.
+	if ok, err := e.blockers(t, (*state.Task).PlanIsApproved); err != nil || !ok {
+		return err == nil, err
+	}
 	fix := s.PlanSession != "" && s.Feedback != ""
 	if !fix {
 		if waiting, err := e.pinJira(ctx, t, s); waiting || err != nil {
@@ -548,12 +568,16 @@ func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 }
 
 // runChecks runs the repo's checks. On a failure it sends the task back to
-// coding with the output (or to me past the cap) and returns false.
-func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
+// coding with the output (or to me past the cap) and returns false. If ctx
+// ends, it changes nothing and returns ctx's error.
+func (e *Engine) runChecks(ctx context.Context, t *task.Task, s *state.Task) (bool, error) {
 	for _, c := range e.Proj.Repos[t.Repo].Checks {
-		out, err := e.runCheck(t.ID, s.Worktree, c)
+		out, err := e.runCheck(ctx, t.ID, s.Worktree, c)
 		if err == nil {
 			continue
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
 		}
 		s.CodeRounds++
 		s.Feedback = fmt.Sprintf("Check failed: `%s`\n\n```\n%s\n```", c, tailLines(out, 150))
@@ -568,8 +592,8 @@ func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
 	return true, nil
 }
 
-func (e *Engine) checks(t *task.Task, s *state.Task) error {
-	if ok, err := e.runChecks(t, s); !ok || err != nil {
+func (e *Engine) checks(ctx context.Context, t *task.Task, s *state.Task) error {
+	if ok, err := e.runChecks(ctx, t, s); !ok || err != nil {
 		return err
 	}
 	if err := git.Push(s.Worktree, s.Branch); err != nil {
@@ -717,6 +741,20 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	if !upToDate {
 		return e.catchUp(ctx, t, s)
 	}
+	if s.CatchUpChecks {
+		// Again after a restart: the push is safe to repeat.
+		if err := git.Push(s.Worktree, s.Branch); err != nil {
+			return stuck("push: %v", err)
+		}
+		ok, err := e.runChecks(ctx, t, s)
+		if ctx.Err() != nil {
+			return ctx.Err() // still owed
+		}
+		s.CatchUpChecks = false // on a failure the full loop checks it again
+		if !ok || err != nil {
+			return err // back to coding (or to me) with the failure
+		}
+	}
 	s.Feedback = "" // a hint about a conflict that is gone
 	if summary == "" {
 		if summary, err = e.commitSummary(ctx, t, s); err != nil {
@@ -797,27 +835,28 @@ func (e *Engine) cleanup(t *task.Task, s *state.Task) {
 }
 
 // catchUp merges the latest main into the task branch after another task
-// merged. Clean: push, re-run the checks, and keep my approval. Conflicts:
+// merged. Clean: the next pass pushes, re-runs the checks, and keeps my
+// approval. Conflicts:
 // the AI resolves them, up to retries.conflicts times since my last approval
 // or retry, then checks, AI review and my approval run again.
 func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error {
+	// Saved before the merge: once the branch is up to date nothing else tells
+	// that its checks didn't run yet, should smc stop or be paused before them.
+	s.CatchUpChecks = true
+	if cancelled, err := e.save(s); err != nil || cancelled {
+		return err
+	}
 	files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)
 	if err != nil {
+		s.CatchUpChecks = false
 		return stuck("merge %s into the branch: %v", e.Proj.BaseBranch, err)
 	}
 	if len(files) == 0 {
 		e.say("%s: %s moved on; merged it in cleanly", t.ID, e.Proj.BaseBranch)
 		s.Feedback = "" // a hint about a conflict that is gone
-		if err := git.Push(s.Worktree, s.Branch); err != nil {
-			return stuck("push: %v", err)
-		}
-		// Don't look at the pause here: after Resume the branch would be up to
-		// date and merge without these checks.
-		if ok, err := e.runChecks(t, s); !ok || err != nil {
-			return err // back to coding (or to me) with the failure
-		}
-		return nil // still Merging; the next pass merges
+		return nil      // still Merging; the next pass pushes, checks and merges
 	}
+	s.CatchUpChecks = false // the full loop below runs them
 
 	if s.ConflictTries >= e.Proj.Retries.Conflicts {
 		git.AbortMerge(s.Worktree)
@@ -956,13 +995,23 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 				CostUSD: res.CostUSD, Turns: res.NumTurns, InputTokens: res.Usage.InputTokens,
 				OutputTokens: res.Usage.OutputTokens, DurationMS: res.DurationMS, LogPath: st.LogPath, StartedAt: start,
 			})
-			if hit, at := res.LimitHit(); hit {
+			hit, at := res.LimitHit()
+			what := "limit hit"
+			if res.KilledForOverage && res.RateLimit != nil {
+				// Credits start where the limit ends: wait for the reset like the
+				// others do, if it is known. Else the task comes to me (below):
+				// trying again blindly could spend credits each time.
+				if reset := time.Unix(res.RateLimit.ResetsAt, 0); reset.After(e.Now()) {
+					hit, at, what = true, reset, "stopped before using usage credits"
+				}
+			}
+			if hit {
 				if at.IsZero() || at.Before(e.Now()) {
 					at = e.Now().Add(15 * time.Minute)
 				}
-				e.say("%s: usage limit hit; waiting until %s", id, at.Format("Jan 2 15:04"))
-				e.Store.Event(id, "usage", "limit hit; waiting until "+at.Format(time.RFC3339))
-				if err := e.pause(ctx, id, at, "limit hit"); err != nil {
+				e.say("%s: usage %s; waiting until %s", id, what, at.Format("Jan 2 15:04"))
+				e.Store.Event(id, "usage", what+"; waiting until "+at.Format(time.RFC3339))
+				if err := e.pause(ctx, id, at, what); err != nil {
 					return nil, err
 				}
 				continue

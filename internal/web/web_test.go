@@ -283,6 +283,61 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.Done)
 }
 
+// The task id in a log or plan address must not lead out of the task's folder.
+func TestFilesOnlyOfKnownTasks(t *testing.T) {
+	_, h, hub := setup(t)
+	dir := hub.Project("shop").Dir()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "outside.txt"), []byte("OUTSIDE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"/p/shop/t/%2e%2e/log/project.yaml",
+		"/p/shop/t/%2e%2e%2f%2e%2e%2f%2e%2e/log/outside.txt",
+		"/p/shop/t/%2e%2e%2f%2e%2e%2f%2e%2e/plan/outside.txt",
+		"/p/shop/t/nope/log/x.log",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7777"+path, nil))
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "OUTSIDE") {
+			t.Errorf("%s: got %d, want 404:\n%s", path, rec.Code, rec.Body)
+		}
+	}
+}
+
+// A form made for another gate or an older plan must not decide anything.
+func TestDecisionFromOldPage(t *testing.T) {
+	s, h, hub := setup(t)
+	waitState(t, hub, "A", state.PlanApproval)
+	p := hub.Project("shop")
+	_, body := get(t, h, "/p/shop/t/A")
+	wantIn(t, body, `name="gate" value="plan"`, `name="version" value="1"`)
+
+	plan := pipeline.PlanPath(p.Dir(), "A")
+	before, _ := os.ReadFile(plan)
+	for _, form := range []url.Values{
+		{"gate": {"plan"}, "version": {"0"}, "plan": {"an older plan"}},
+		{"gate": {"code"}},
+	} {
+		form.Set("token", s.token)
+		w := post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", form)
+		if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "error=") {
+			t.Fatalf("%v: %d %s", form, w.Code, w.Header().Get("Location"))
+		}
+	}
+	after, _ := os.ReadFile(plan)
+	if ok, _ := p.Store.HasDecision("A", state.PlanApproval); ok || string(after) != string(before) {
+		t.Fatalf("an old page decided or changed the plan: %q", after)
+	}
+
+	w := post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}, "gate": {"plan"}, "version": {"1"}})
+	if !strings.Contains(w.Header().Get("Location"), "flash=approved") {
+		t.Fatalf("approve: %s", w.Header().Get("Location"))
+	}
+	waitState(t, hub, "A", state.CodeApproval)
+	_, body = get(t, h, "/p/shop/t/A")
+	wantIn(t, body, `name="gate" value="code"`)
+}
+
 func TestLogThinking(t *testing.T) {
 	_, h, hub := setup(t)
 	logDir := pipeline.LogDir(hub.Project("shop").Dir(), "A")

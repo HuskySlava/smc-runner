@@ -373,6 +373,96 @@ func TestBlockerReplanMakesDependentStale(t *testing.T) {
 	}
 }
 
+// A dependent re-plans once the blocker's new plan is approved, not for every
+// version on the way there.
+func TestReplanWaitsForBlockerApproval(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": "", "B": "A"})
+	p, _ := Open(proj, sh)
+	defer p.Close()
+	settle(t, p)
+	approve(p, "A", state.PlanApproval)
+	settle(t, p) // A at code approval, B's plan waits for me
+
+	// A is planned again and waits for my approval, twice.
+	for range 2 {
+		a, _ := p.Store.Get("A")
+		a.State = state.PlanApproval
+		a.PlanVersion++
+		p.Store.Put(a)
+		settle(t, p)
+		settle(t, p)
+	}
+	b, _ := p.Store.Get("B")
+	if fc.count("B/plan") != 1 || b.State != state.Planning {
+		t.Fatalf("B must wait for A's approval: plans=%d state=%s", fc.count("B/plan"), b.State)
+	}
+	for _, v := range p.Snapshot().Tasks {
+		if v.Task.ID == "B" && !slices.Equal(v.HeldBy, []string{"A"}) {
+			t.Fatalf("B held by %v, want A", v.HeldBy)
+		}
+	}
+	stale := 0
+	ev, _ := p.Store.AllEvents("B")
+	for _, e := range ev {
+		if e.Kind == "stale" {
+			stale++
+		}
+	}
+	if stale != 1 {
+		t.Fatalf("%d stale events for B, want 1: %+v", stale, ev)
+	}
+
+	approve(p, "A", state.PlanApproval)
+	settle(t, p)
+	b, _ = p.Store.Get("B")
+	if fc.count("B/plan") != 2 || b.State != state.PlanApproval || b.BlockerPlans["A"] != 3 {
+		t.Fatalf("B should re-plan once A is approved: plans=%d state=%s from %v", fc.count("B/plan"), b.State, b.BlockerPlans)
+	}
+}
+
+// A tool error must not be tried again on every pass: the step before it may
+// have used Claude.
+func TestToolErrorBacksOff(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": ""})
+	now := time.Now()
+	sh.Now = func() time.Time { return now }
+	p, _ := Open(proj, sh)
+	defer p.Close()
+	// The plan can't be saved: a file is where its folder should be.
+	plans := filepath.Join(config.SMCDir(proj), "plans")
+	if err := os.WriteFile(plans, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ticks := func() {
+		for range 5 {
+			p.Tick(context.Background())
+			p.wg.Wait()
+		}
+	}
+	ticks()
+	if n := fc.count("A/plan"); n != 1 {
+		t.Fatalf("%d plan steps in the first passes, want 1", n)
+	}
+	if note := p.Snapshot().Tasks[0].Note; !strings.Contains(note, "smc failed on it") {
+		t.Fatalf("note: %q", note)
+	}
+	now = now.Add(retryAfter(1))
+	ticks()
+	now = now.Add(retryAfter(1)) // the second wait is longer
+	ticks()
+	if n := fc.count("A/plan"); n != 2 {
+		t.Fatalf("%d plan steps after the first wait, want 2", n)
+	}
+
+	// Fixed: the next try works and the wait is forgotten.
+	os.Remove(plans)
+	now = now.Add(retryAfter(2))
+	settle(t, p)
+	if got := states(t, p); got["A"] != state.PlanApproval || p.Snapshot().Tasks[0].Note != "" {
+		t.Fatalf("after the fix: %v, note %q", got, p.Snapshot().Tasks[0].Note)
+	}
+}
+
 func TestProblems(t *testing.T) {
 	proj, fc, sh := newProject(t, "auto", map[string]string{"A": "B", "B": "A", "C": "X"})
 	os.WriteFile(filepath.Join(config.SMCDir(proj), "tasks", "bad.md"), []byte("nope"), 0o644)
@@ -438,6 +528,39 @@ func TestUnsupportedHostLeavesOtherReposAlone(t *testing.T) {
 	}
 	if fc.count("B/plan") != 0 {
 		t.Fatal("B must not be planned")
+	}
+}
+
+// Steps that wait for the project's own limit must leave the global slots to
+// other projects.
+func TestProjectLimitLeavesGlobalSlots(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": "", "B": "", "C": ""})
+	cfg := filepath.Join(config.SMCDir(proj), "project.yaml")
+	b, _ := os.ReadFile(cfg)
+	if err := os.WriteFile(cfg, append(b, "max_parallel: 1\n"...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	global := pipeline.NewLimiter(3)
+	sh.Slots = []pipeline.Limiter{global}
+	fc.delay = 300 * time.Millisecond
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.Tick(context.Background())
+	for deadline := time.Now().Add(10 * time.Second); fc.inFlight.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no step started")
+		}
+	}
+	time.Sleep(50 * time.Millisecond) // the other two reach their wait
+	if n := global.InUse(); n != 1 {
+		t.Fatalf("%d global slots taken while one step runs, want 1", n)
+	}
+	settle(t, p)
+	if fc.maxSeen.Load() != 1 {
+		t.Fatalf("%d steps at once, want 1", fc.maxSeen.Load())
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -39,9 +40,10 @@ type Project struct {
 	problems map[string]string // task id → why it can't be scheduled
 	running  map[string]bool
 	cancels  map[string]context.CancelFunc
-	stopped  chan struct{} // closed and replaced whenever a task stops
-	process  int64         // this run's row in the store while tracked, else 0
-	jiraBusy bool          // a pass over the Jira issues is running
+	failed   map[string]failure // tasks whose last run ended with a tool error
+	stopped  chan struct{}      // closed and replaced whenever a task stops
+	process  int64              // this run's row in the store while tracked, else 0
+	jiraBusy bool               // a pass over the Jira issues is running
 	jiraWait map[string]jiraWait
 	jiraURL  string
 	now      func() time.Time
@@ -51,6 +53,24 @@ type Project struct {
 	log      *ring
 	wake     chan struct{}
 	wg       sync.WaitGroup
+}
+
+// failure is a task that smc itself failed on (the store, a file), and when to
+// try it again. Each failure in a row doubles the wait: the step before the
+// error may have used Claude, and would again on every try.
+type failure struct {
+	n    int
+	next time.Time
+	err  string
+}
+
+const (
+	retryFirst = 2 * time.Second
+	retryMax   = 5 * time.Minute
+)
+
+func retryAfter(n int) time.Duration {
+	return min(retryFirst<<min(n-1, 10), retryMax)
 }
 
 // jiraWait is why an issue's move failed and when to try again. It is not
@@ -139,6 +159,7 @@ func Open(dir string, sh Shared) (*Project, error) {
 		seen:     map[string]string{},
 		running:  map[string]bool{},
 		cancels:  map[string]context.CancelFunc{},
+		failed:   map[string]failure{},
 		stopped:  make(chan struct{}),
 		log:      newRing(300),
 		wake:     make(chan struct{}, 1),
@@ -146,12 +167,15 @@ func Open(dir string, sh Shared) (*Project, error) {
 	st.OnChange = p.changed
 	e := &pipeline.Engine{
 		Proj: cfg, Store: st, Claude: sh.Claude, Hosts: sh.Hosts, Jira: sh.Jira, Usage: sh.Usage,
-		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep, Now: sh.Now,
+		Lookup: p.lookup, Sleep: sh.Sleep, Now: sh.Now,
 		OnStep: p.changed,
 	}
+	// The project's own limit comes first: a step that waits for it must not
+	// hold a global slot that another project could use.
 	if cfg.MaxParallel > 0 {
 		e.Slots = append(e.Slots, pipeline.NewLimiter(cfg.MaxParallel))
 	}
+	e.Slots = append(e.Slots, sh.Slots...)
 	out := sh.Out
 	e.Out = writerFunc(func(b []byte) (int, error) {
 		for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
@@ -229,7 +253,7 @@ func (p *Project) Tick(ctx context.Context) {
 			return
 		}
 		p.mu.Lock()
-		skip := p.running[t.ID] || p.problems[t.ID] != ""
+		skip := p.running[t.ID] || p.problems[t.ID] != "" || p.now().Before(p.failed[t.ID].next)
 		p.mu.Unlock()
 		if skip {
 			continue
@@ -463,7 +487,7 @@ func (p *Project) runnable(t *task.Task, s *state.Task, jc *state.JiraCheck) boo
 		}
 		ok, _ := p.Store.HasDecision(t.ID, s.State)
 		return ok
-	case state.New:
+	case state.New, state.Planning: // a re-plan waits for the blockers' plans too
 		return p.blockersPass(t, (*state.Task).PlanIsApproved)
 	case state.PlanApproved:
 		return p.blockersPass(t, func(b *state.Task) bool { return b.State == state.Done })
@@ -500,11 +524,17 @@ func (p *Project) start(ctx context.Context, t *task.Task) {
 	go func() {
 		defer p.wg.Done()
 		_, err := p.Engine.Advance(ctx, t)
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, pipeline.ErrPaused) {
-			p.log.add(fmt.Sprintf("%s: error: %v", t.ID, err))
-		}
+		broke := err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, pipeline.ErrPaused)
 		cancel()
 		p.mu.Lock()
+		if f := p.failed[t.ID]; broke {
+			f.n++
+			f.next, f.err = p.now().Add(retryAfter(f.n)), err.Error()
+			p.failed[t.ID] = f
+			p.log.add(fmt.Sprintf("%s: error: %v (trying again in %s)", t.ID, err, retryAfter(f.n)))
+		} else {
+			delete(p.failed, t.ID)
+		}
 		delete(p.running, t.ID)
 		delete(p.cancels, t.ID)
 		close(p.stopped)
@@ -620,6 +650,7 @@ func (p *Project) Snapshot() Snapshot {
 	for k, v := range p.running {
 		running[k] = v
 	}
+	failed := maps.Clone(p.failed)
 	p.mu.Unlock()
 
 	snap := Snapshot{Name: p.Name, Dir: p.Cfg.Dir, Log: p.log.lines()}
@@ -659,6 +690,9 @@ func (p *Project) Snapshot() Snapshot {
 				}
 			}
 		}
+		if f, ok := failed[t.ID]; ok && !v.Running {
+			notes = append(notes, "smc failed on it, trying again by itself: "+f.err)
+		}
 		if pipeline.ChangedLate(t, s) {
 			notes = append(notes, "task file changed after coding started; change not applied")
 		}
@@ -689,11 +723,11 @@ func (p *Project) Snapshot() Snapshot {
 // the pause.
 func (p *Project) couldGoOn(v *TaskView) bool {
 	switch st := v.State.State; st {
-	case state.Planning, state.PlanReview, state.Coding, state.Checks, state.CodeReview, state.Merging:
+	case state.PlanReview, state.Coding, state.Checks, state.CodeReview, state.Merging:
 		return true
 	case state.PlanApproval, state.CodeApproval:
 		return v.Decision || p.autoGate(st)
-	case state.PlanApproved:
+	case state.Planning, state.PlanApproved:
 		return len(v.HeldBy) == 0
 	}
 	return false

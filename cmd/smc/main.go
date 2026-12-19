@@ -321,7 +321,7 @@ func run(cfgPath, dir, id string) error {
 		case state.Planning:
 			if told != s.State {
 				told = s.State
-				fmt.Printf("%s waits for Jira; trying again every %s\n", id, pipeline.JiraRetry)
+				fmt.Printf("%s waits for Jira or for its blockers' plans %v; trying again every %s\n", id, t.DependsOn, pipeline.JiraRetry)
 			}
 			select {
 			case <-ctx.Done():

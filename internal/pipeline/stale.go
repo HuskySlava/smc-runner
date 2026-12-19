@@ -30,6 +30,11 @@ func Stale(store *state.Store, t *task.Task, s *state.Task) (string, error) {
 	if s.PlanVersion == 0 || !inPlanning(s) {
 		return "", nil
 	}
+	if s.State == state.Planning && (s.PlanSession == "" || s.Feedback == "") {
+		// It plans from scratch anyway, and reads everything again then. It may
+		// wait a long time first (blockers, a pause): don't re-plan it on every pass.
+		return "", nil
+	}
 	if s.TaskHash != "" && s.TaskHash != t.Hash {
 		return "task file changed", nil
 	}

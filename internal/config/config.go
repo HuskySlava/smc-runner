@@ -21,7 +21,7 @@ type Global struct {
 	} `yaml:"claude"`
 	Limits struct {
 		MaxParallel  int     `yaml:"max_parallel"`   // default 3
-		UsagePauseAt float64 `yaml:"usage_pause_at"` // 0..1, default 0.6
+		UsagePauseAt float64 `yaml:"usage_pause_at"` // 0..1, default 0.6; 0 = only at the limit itself
 	} `yaml:"limits"`
 	Notifications struct {
 		Enabled   bool `yaml:"enabled"`    // default true
@@ -124,6 +124,7 @@ func LoadGlobal(path string) (*Global, error) {
 	g := &Global{}
 	// Set before reading, so an explicit false or 0 is kept.
 	g.Notifications.Enabled, g.Notifications.UsageStep = true, 5
+	g.Limits.UsagePauseAt = 0.6
 	if err := readYAML(path, g); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -136,8 +137,8 @@ func LoadGlobal(path string) (*Global, error) {
 	if g.Limits.MaxParallel <= 0 {
 		g.Limits.MaxParallel = 3
 	}
-	if g.Limits.UsagePauseAt <= 0 {
-		g.Limits.UsagePauseAt = 0.6
+	if p := g.Limits.UsagePauseAt; p < 0 || p > 1 {
+		return nil, fmt.Errorf("%s: limits.usage_pause_at must be from 0 to 1 (0.6 = 60%%), got %v", path, p)
 	}
 	return g, nil
 }

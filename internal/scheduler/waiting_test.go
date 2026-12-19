@@ -54,6 +54,7 @@ func TestHeldBy(t *testing.T) {
 		{"T plan_approved N P R C D X", "N P R C X"}, // until they are merged
 		{"T new P N P", "P N"},
 		{"T new R D", ""},
+		{"T planning N P R C D X", "N P X"}, // a re-plan waits like the first plan
 		{"T plan_approved D", ""},
 		{"T new", ""},
 		{"T plan_approval N", ""},

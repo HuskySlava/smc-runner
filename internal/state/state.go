@@ -72,6 +72,9 @@ type Task struct {
 
 	MergeSummary string `json:"merge_summary,omitempty"` // commit summary of a merge that a pause held back
 
+	// Main was merged into the branch cleanly; the push and the checks must run before the PR merges.
+	CatchUpChecks bool `json:"catch_up_checks,omitempty"`
+
 	PRNumber int       `json:"pr_number,omitempty"`
 	PRURL    string    `json:"pr_url,omitempty"`
 	ReadyAt  time.Time `json:"ready_at,omitzero"` // PR marked ready; my comments after this are feedback
@@ -226,7 +229,8 @@ func (s *Store) changed(err error) error {
 // stamped. 0 is a database from before versioning; its format is 1.
 // 2 added the Jira issue copy and milestones to tasks.
 // 3 added the pause, which an older smc would ignore.
-const DataVersion = 3
+// 4 added Task.CatchUpChecks: an older smc would drop it and merge unchecked.
+const DataVersion = 4
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);

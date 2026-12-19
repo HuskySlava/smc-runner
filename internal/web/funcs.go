@@ -56,7 +56,7 @@ var funcs = template.FuncMap{
 		} else if (v.State.State == state.PlanApproval || v.State.State == state.CodeApproval) && !v.NeedsMe {
 			l = strings.Replace(l, "needs you", "auto-approving", 1)
 		}
-		if v.State.State == state.New && len(v.Blockers) > 0 {
+		if v.State.State == state.New && len(v.Blockers) > 0 || v.State.State == state.Planning && len(v.HeldBy) > 0 {
 			l = "waits for blocker plans"
 		}
 		if v.Paused {

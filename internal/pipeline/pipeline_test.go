@@ -46,6 +46,9 @@ func (f *fakeClaude) Run(_ context.Context, st claude.Step) (*claude.Result, err
 	if r.Subtype == "" {
 		r.Subtype = "success"
 	}
+	if r.KilledForOverage { // as the real runner does
+		return r, errors.New("stopped: run started using usage credits")
+	}
 	return r, nil
 }
 
@@ -242,6 +245,24 @@ func TestPlanReviewCapGoesToMe(t *testing.T) {
 	}
 }
 
+// `smc cancel` in a terminal, while another smc runs a step of the task.
+func TestCancelFromAnotherProcessWins(t *testing.T) {
+	v := newEnv(t, nil)
+	v.fc.byStep["plan"] = func(claude.Step, int) *claude.Result {
+		s, _ := v.e.Store.Get(v.t.ID)
+		s.State = state.Cancelled
+		if err := v.e.Store.Put(s); err != nil {
+			t.Error(err)
+		}
+		return &claude.Result{Text: "## Goal\nDo it"}
+	}
+	v.advance(t, state.Cancelled)
+	if s, _ := v.e.Store.Get(v.t.ID); s.State != state.Cancelled || v.fc.count["plan_review"] != 0 {
+		t.Fatalf("state %s, steps %v", s.State, v.fc.count)
+	}
+	v.advance(t, state.Cancelled) // and it stays so
+}
+
 func TestChecksFailThenFix(t *testing.T) {
 	v := newEnv(t, []string{"grep -q v2 feature.go"})
 	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
@@ -256,6 +277,30 @@ func TestChecksFailThenFix(t *testing.T) {
 	}
 }
 
+// A cancelled task (or smc shutting down) stops a running check at once, with
+// what it started, and it is not taken for a failed check.
+func TestCancelStopsChecks(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "survived")
+	v := newEnv(t, nil)
+	v.e.Proj.Repos["app"] = config.Repo{Host: "github", Checks: []string{"sh -c 'sleep 3; touch " + marker + "' & wait"}}
+	v.e.Proj.Approvals.Plan = "auto"
+	ctx, cancel := context.WithCancel(context.Background())
+	v.fc.byStep["code_review"] = func(claude.Step, int) *claude.Result { t.Error("the review ran"); return approve() }
+	time.AfterFunc(500*time.Millisecond, cancel)
+	start := time.Now()
+	s, err := v.e.Advance(ctx, v.t)
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 2500*time.Millisecond {
+		t.Fatalf("err %v after %s", err, time.Since(start))
+	}
+	if s.State != state.Checks || s.CodeRounds != 0 || v.host.created != 0 {
+		t.Fatalf("state %s, fix rounds %d, %d PRs", s.State, s.CodeRounds, v.host.created)
+	}
+	time.Sleep(3 * time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the check's child process went on after the cancel")
+	}
+}
+
 func TestChecksDontGetSecrets(t *testing.T) {
 	v := newEnv(t, nil)
 	t.Setenv(secret.JiraToken, "tok-should-not-leak")
@@ -264,7 +309,7 @@ func TestChecksDontGetSecrets(t *testing.T) {
 	var said strings.Builder
 	v.e.Out, v.e.Now = &said, time.Now
 	dir := t.TempDir()
-	out, err := v.e.runCheck("SA-1", dir, "env")
+	out, err := v.e.runCheck(context.Background(), "SA-1", dir, "env")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,6 +351,37 @@ func TestHumanCodeDeclineUsesPRComments(t *testing.T) {
 	}
 	if v.host.created != 1 || v.host.readied != 1 {
 		t.Fatalf("PR should be reused and readied once: %+v", v.host)
+	}
+}
+
+// A run stopped for using credits waits for the limit's reset and goes on. If
+// the reset isn't known, the task comes to me instead of trying again.
+func TestOverageWaitsForReset(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		v := newEnv(t, nil)
+		var slept []time.Duration
+		v.e.Sleep = func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }
+		v.fc.byStep["plan"] = func(_ claude.Step, n int) *claude.Result {
+			if n > 1 {
+				return &claude.Result{Text: "## Goal\nDo it"}
+			}
+			rl := &claude.RateLimitInfo{IsUsingOverage: true}
+			if known {
+				rl.ResetsAt = time.Now().Add(time.Hour).Unix()
+			}
+			return &claude.Result{KilledForOverage: true, RateLimit: rl}
+		}
+		if !known {
+			s := v.advance(t, state.NeedsMe)
+			if !strings.Contains(s.Reason, "usage credits") || len(slept) != 0 || v.fc.count["plan"] != 1 {
+				t.Fatalf("reset unknown: %q, slept %v, %v", s.Reason, slept, v.fc.count)
+			}
+			continue
+		}
+		v.advance(t, state.PlanApproval)
+		if v.fc.count["plan"] != 2 || len(slept) != 1 || slept[0] < 59*time.Minute || slept[0] > 62*time.Minute {
+			t.Fatalf("reset known: plans %d, slept %v", v.fc.count["plan"], slept)
+		}
 	}
 }
 
@@ -850,6 +926,45 @@ func TestCleanCatchUpKeepsApproval(t *testing.T) {
 	if v.fc.count["code_review"] != 1 || v.fc.count["resolve"] != 0 {
 		t.Fatalf("clean catch-up must not re-review or resolve: %v", v.fc.count)
 	}
+}
+
+// smc can die after main was merged into the branch and before the checks ran:
+// the restart must not merge the PR without them.
+func TestCatchUpChecksSurviveRestart(t *testing.T) {
+	v := newEnv(t, []string{"test ! -f breaks.txt"})
+	v.e.Proj.Approvals.Plan = "auto"
+	v.advance(t, state.CodeApproval)
+	pushToMain(t, v, "breaks.txt", "x\n")
+
+	// I approved, and smc died where the catch-up had just merged main in.
+	s, _ := v.e.Store.Get(v.t.ID)
+	s.State = state.Merging
+	if err := v.e.catchUpForTest(s); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := v.e.Store.Get(v.t.ID)
+	if up, _ := git.IsAncestor(saved.Worktree, "main"); !up || !saved.CatchUpChecks {
+		t.Fatalf("after the crash: up to date %v, checks owed %v", up, saved.CatchUpChecks)
+	}
+
+	got := v.advance(t, state.NeedsMe)
+	if v.host.merged != 0 || !strings.HasPrefix(got.Reason, "checks failed") || got.CatchUpChecks {
+		t.Fatalf("merged %d times, reason %q, checks still owed %v", v.host.merged, got.Reason, got.CatchUpChecks)
+	}
+}
+
+// catchUpForTest does the part of a catch-up that is done when smc dies right
+// after merging main into the branch: the marker is saved, nothing else is.
+func (e *Engine) catchUpForTest(s *state.Task) error {
+	if err := git.Fetch(s.Worktree); err != nil {
+		return err
+	}
+	s.CatchUpChecks = true
+	if err := e.Store.Put(s); err != nil {
+		return err
+	}
+	_, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)
+	return err
 }
 
 func TestConflictResolvedNeedsApprovalAgain(t *testing.T) {
