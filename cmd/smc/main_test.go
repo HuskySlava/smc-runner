@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -14,7 +15,9 @@ import (
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
+	"smc-runner/internal/jira"
 	"smc-runner/internal/secret"
+	"smc-runner/internal/task"
 )
 
 // fakeHost only answers Check.
@@ -112,6 +115,125 @@ func TestJiraIssue(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "tok-should-not-leak") {
 		t.Errorf("token printed:\n%s", out.String())
+	}
+}
+
+// fakeJira answers with one title, or err.
+type fakeJira struct {
+	title string
+	err   error
+	reads int
+}
+
+func (f *fakeJira) Issue(_ context.Context, key string) (*jira.Issue, error) {
+	f.reads++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &jira.Issue{Key: key, Summary: f.title}, nil
+}
+
+func TestJiraAdd(t *testing.T) {
+	for _, title := range []string{
+		`Fix: "quotes" & 'colons': #1 --- \ é`, "yes", "123", "- [x] {a}\n---\nrepo: evil", "  spaces  ", "🚀 %d | > *", strings.Repeat("long title ", 40),
+	} {
+		dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
+		path, err := addJiraTask(context.Background(), &fakeJira{title: title}, dir, "CT-123", "")
+		if err != nil {
+			t.Fatalf("%q: %v", title, err)
+		}
+		if want := filepath.Join(config.SMCDir(dir), "tasks", "CT-123.md"); path != want {
+			t.Fatalf("path = %s, want %s", path, want)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tk, err := task.Parse(path, b)
+		if err != nil {
+			t.Fatalf("%v in:\n%s", err, b)
+		}
+		if tk.ID != "CT-123" || tk.Jira != "CT-123" || tk.Title != title || tk.Repo != "app" || len(tk.DependsOn) != 0 || tk.Body != "" {
+			t.Fatalf("got %+v from:\n%s", tk, b)
+		}
+		if !strings.Contains(string(b), "depends_on: []") {
+			t.Fatalf("no depends_on in:\n%s", b)
+		}
+	}
+}
+
+func TestJiraAddRefuses(t *testing.T) {
+	const two = "repos:\n  app: {}\n  web: {}\n"
+	const other = "---\nid: CT-1\ntitle: T\nrepo: app\n---\nbody\n"
+	for _, tc := range []struct {
+		name, key, repo string
+		file            string // an existing task file with id CT-1
+		err             error
+		want            string
+	}{
+		{name: "bad key", key: "ct-1", repo: "app", want: "bad jira key"},
+		{name: "no repo", key: "CT-1", want: "[app web]"},
+		{name: "unknown repo", key: "CT-1", repo: "nope", want: `"nope" is not in project.yaml`},
+		{name: "file exists", key: "CT-1", repo: "app", file: "CT-1.md", want: "already exists"},
+		{name: "id exists", key: "CT-1", repo: "app", file: "other.md", want: "task CT-1 already exists"},
+		{name: "unreadable", key: "CT-1", repo: "app", err: errors.New("jira CT-1: not found"), want: "not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newProject(t, two, nil)
+			tasks := filepath.Join(config.SMCDir(dir), "tasks")
+			files := 0
+			if tc.file != "" {
+				files = 1
+				os.WriteFile(filepath.Join(tasks, tc.file), []byte(other), 0o644)
+			}
+			fj := &fakeJira{title: "T", err: tc.err}
+			_, err := addJiraTask(context.Background(), fj, dir, tc.key, tc.repo)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+			if tc.err == nil && fj.reads != 0 {
+				t.Errorf("Jira was read before the local checks")
+			}
+			got, _ := os.ReadDir(tasks)
+			if len(got) != files {
+				t.Fatalf("a file was written: %v", got)
+			}
+			if tc.file != "" {
+				if b, _ := os.ReadFile(filepath.Join(tasks, tc.file)); string(b) != other {
+					t.Fatalf("%s was changed:\n%s", tc.file, b)
+				}
+			}
+		})
+	}
+}
+
+func TestParseJiraAdd(t *testing.T) {
+	want := jiraAddArgs{key: "CT-1", repo: "app", dir: "/p", cfgPath: "cfg"}
+	for _, args := range [][]string{
+		{"CT-1", "--repo", "app", "--project", "/p"},
+		{"-repo", "app", "-project=/p", "CT-1"},
+		{"--repo", "app", "CT-1", "--project", "/p"},
+	} {
+		if got, err := parseJiraAdd(args, "cfg"); err != nil || got != want {
+			t.Errorf("%v: got %+v %v", args, got, err)
+		}
+	}
+	if got, err := parseJiraAdd([]string{"CT-1"}, "cfg"); err != nil || got.dir != "." {
+		t.Errorf("defaults: got %+v %v", got, err)
+	}
+	for _, args := range [][]string{{}, {"CT-1", "CT-2"}, {"CT-1", "--nope"}} {
+		if _, err := parseJiraAdd(args, "cfg"); err == nil {
+			t.Errorf("%v: want an error", args)
+		}
+	}
+}
+
+func TestCheckReportsBadJiraKey(t *testing.T) {
+	dir := newProject(t, "repos:\n  a: {}\n", map[string]string{"a": "https://github.com/me/a.git"})
+	os.WriteFile(filepath.Join(config.SMCDir(dir), "tasks", "x.md"), []byte("---\nid: X\ntitle: T\nrepo: a\njira: ct-1\n---\nbody\n"), 0o644)
+	err := check(dir, codehost.Hosts{codehost.GitHub: &fakeHost{}})
+	if err == nil || !strings.Contains(err.Error(), `x.md: bad jira key "ct-1"`) {
+		t.Fatalf("got %v", err)
 	}
 }
 

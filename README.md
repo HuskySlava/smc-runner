@@ -31,12 +31,25 @@ projects:
 
 ### Jira (optional)
 
-For now this only lets you look up an issue from the terminal. Jira Cloud only.
+Lets a task link to a Jira issue, so the AI gets the issue's title and description. smc only reads Jira. Jira Cloud only.
 
 1. Create an API token at [id.atlassian.com](https://id.atlassian.com) > Security.
 2. Export it in the shell or service that runs smc: `export SMC_JIRA_TOKEN=...`. Don't put it in a config file; smc won't read it from there.
 3. Add the `jira:` block above to the global config, with the email of the account that owns the token.
 4. Test it: `smc jira CT-123` prints the issue, its link and the statuses it can move to. It changes nothing.
+
+Create a linked task from the project folder:
+
+```sh
+smc jira add CT-123 --repo backend   # writes .smc/tasks/CT-123.md
+```
+
+`--repo` can be left out if the project has one repo; `--project <dir>` picks another project folder. Or add `jira: CT-123` to the header of any task file. A linked task may have an empty body. If the body and the issue disagree, the AI is told that the task file wins.
+
+- **When it's read:** when planning starts. Every later step uses that saved copy.
+- **Edits in Jira:** smc looks again about every 5 minutes. If the title or description changed and the task isn't coded yet, it is re-planned; after that, the task page only shows a note. The page also shows the issue's status until the task is merged. (`smc run <project> <task>` reads the issue only when it plans.)
+- **Jira is down:** a task that isn't planned yet waits and tries again by itself. Planned tasks carry on with the saved copy.
+- **Anything you must fix** (no config, bad token, wrong key, no access): a task that isn't coded yet goes to "needs you" with the reason. Fix it, then retry. Changes to the `jira:` block work right away, but a new `SMC_JIRA_TOKEN` needs an smc restart before you retry.
 
 ## A project
 
@@ -59,13 +72,14 @@ id: CT-1738
 title: Security
 repo: backend
 depends_on: [CT-1735]
+jira: CT-1738        # optional, see "Jira (optional)"
 ---
 Add rate limiting to the login endpoint…
 ```
 
 `smc init` also writes `.smc/GUIDE.md`: point an AI at it ("read .smc/GUIDE.md and set this project up with me") and it walks you through the config and the gantt. Run `smc check <project>` to validate. It also checks that each repo's code host is supported and that you are logged in to it.
 
-Edit, add or remove task files any time. A plan that isn't coded yet is redone when its task or a blocker's plan changes.
+Edit, add or remove task files any time. A plan that isn't coded yet is redone when its task, its Jira issue or a blocker's plan changes.
 
 ### Code hosts
 

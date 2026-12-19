@@ -66,6 +66,10 @@ func (p *Project) Retry(id, hint string) error {
 		s.Feedback = strings.TrimSpace(s.Feedback + "\n\nHint from the human: " + hint)
 		s.FeedbackFromHuman = true
 	}
+	// First, so the old Jira error can't send the task straight back.
+	if err := p.Store.ResetJiraCheck(id, p.now()); err != nil {
+		return err
+	}
 	if err := p.Store.Put(s); err != nil {
 		return err
 	}

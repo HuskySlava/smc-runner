@@ -192,11 +192,19 @@ func Targets(ts []Transition) []string {
 
 var keyRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]+-[1-9][0-9]*$`)
 
+// CheckKey says what is wrong with a malformed issue key.
+func CheckKey(key string) error {
+	if !keyRE.MatchString(key) {
+		return fmt.Errorf("bad jira key %q: want uppercase letters, a dash and a number, like CT-123", key)
+	}
+	return nil
+}
+
 // do sends one request about an issue; suffix goes after the key in the URL.
 // A GET decodes the answer into out, a POST expects 204.
 func (c *Cloud) do(ctx context.Context, method, key, suffix string, body []byte, out any) error {
-	if !keyRE.MatchString(key) {
-		return fmt.Errorf("bad jira key %q: want uppercase letters, a dash and a number, like CT-123", key)
+	if err := CheckKey(key); err != nil {
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+"/rest/api/2/issue/"+key+suffix, bytes.NewReader(body))
 	if err != nil {

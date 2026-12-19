@@ -61,6 +61,9 @@ var funcs = template.FuncMap{
 		if v.State.State == state.New && len(v.Blockers) > 0 {
 			l = "waits for blocker plans"
 		}
+		if v.JiraWait {
+			l = "waits for Jira"
+		}
 		return l
 	},
 	// class is the colour family for a task.

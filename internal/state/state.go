@@ -47,6 +47,7 @@ type Task struct {
 	// What the current plan was made from; a change makes it stale.
 	TaskHash     string         `json:"task_hash,omitempty"`
 	BlockerPlans map[string]int `json:"blocker_plans,omitempty"` // blocker id → its plan version
+	Jira         *JiraIssue     `json:"jira,omitempty"`          // the copy every step uses; only planning sets it
 
 	CodeSession string `json:"code_session,omitempty"`
 	CodeRounds  int    `json:"code_rounds,omitempty"` // check failures + AI code review declines in a row
@@ -77,6 +78,26 @@ func (t *Task) PlanIsApproved() bool {
 		return true
 	}
 	return false
+}
+
+// JiraIssue is a saved copy of a Jira issue.
+type JiraIssue struct {
+	Key         string    `json:"key"` // as in the task file, even if Jira moved the issue
+	Title       string    `json:"title"`
+	Description string    `json:"description,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	ReadAt      time.Time `json:"read_at"`
+}
+
+// JiraCheck is the latest look at a task's Jira issue. It is stored apart
+// from Task, which a running step overwrites as a whole.
+type JiraCheck struct {
+	Key       string     `json:"key"`
+	At        time.Time  `json:"-"`               // when the read started; zero = check again now
+	Issue     *JiraIssue `json:"issue,omitempty"` // last good read of Key
+	Err       string     `json:"err,omitempty"`   // why the latest read failed
+	Temporary bool       `json:"temporary,omitempty"`
 }
 
 // Run is one AI step run, for logs and reports.
@@ -121,6 +142,8 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id TEXT, at TEXT, kind TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS decisions (task_id TEXT, gate TEXT, approve INTEGER, message TEXT, at TEXT,
 	PRIMARY KEY (task_id, gate));
+CREATE TABLE IF NOT EXISTS jira_checks (task_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
+	reset_at INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);
 `
 
 // Open opens (and creates) the store. Safe to use from two processes at once
@@ -267,6 +290,46 @@ func (s *Store) TakeDecision(taskID, gate string) (*Decision, error) {
 		return nil, nil
 	}
 	return d, err
+}
+
+// JiraCheck returns the latest look at the task's Jira issue, or an empty one.
+func (s *Store) JiraCheck(taskID string) (*JiraCheck, error) {
+	c := &JiraCheck{}
+	var at int64
+	var data string
+	err := s.db.QueryRow(`SELECT at, data FROM jira_checks WHERE task_id = ?`, taskID).Scan(&at, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if at != 0 {
+		c.At = time.Unix(0, at)
+	}
+	return c, json.Unmarshal([]byte(data), c)
+}
+
+// PutJiraCheck saves a look at the issue, unless a newer one is stored or the
+// read started before the last reset.
+func (s *Store) PutJiraCheck(taskID string, c *JiraCheck) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO jira_checks (task_id, at, data) VALUES (?,?,?)
+		ON CONFLICT(task_id) DO UPDATE SET at = excluded.at, data = excluded.data
+		WHERE excluded.at >= jira_checks.at AND excluded.at >= jira_checks.reset_at`,
+		taskID, c.At.UnixNano(), string(b))
+	return err
+}
+
+// ResetJiraCheck forgets the error and makes the next check due now. A read
+// that started before now can't bring the old error back.
+func (s *Store) ResetJiraCheck(taskID string, now time.Time) error {
+	_, err := s.db.Exec(`UPDATE jira_checks SET at = 0, reset_at = ?, data = json_remove(data, '$.err', '$.temporary')
+		WHERE task_id = ?`, now.UnixNano(), taskID)
+	return err
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
