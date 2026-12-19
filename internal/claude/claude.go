@@ -42,6 +42,18 @@ type Step struct {
 	LogPath          string // full stream-json log; empty = no log
 }
 
+// maxArgPrompt is the longest prompt passed as an argument. Linux refuses to
+// start a command with one argument over 128 KiB, and a prompt can carry a
+// long check output or Jira description.
+const maxArgPrompt = 100_000
+
+// pipedNote is the prompt argument when the real prompt is piped in instead
+// (the documented `cat file | claude -p "query"`).
+const pipedNote = "Your whole task is the text given on standard input. Read it and do what it says."
+
+// piped reports whether the prompt goes in through stdin.
+func (s Step) piped() bool { return len(s.Prompt) > maxArgPrompt }
+
 // Args builds the claude command-line arguments for the step.
 func (s Step) Args() []string {
 	a := []string{"-p", "--output-format", "stream-json", "--verbose"}
@@ -87,6 +99,9 @@ func (s Step) Args() []string {
 	if !s.KeepMCP {
 		a = append(a, "--strict-mcp-config")
 	}
+	if s.piped() {
+		return append(a, "--", pipedNote)
+	}
 	return append(a, "--", s.Prompt)
 }
 
@@ -104,6 +119,9 @@ func (r Runner) Run(ctx context.Context, s Step) (*Result, error) {
 	cmd := exec.CommandContext(ctx, bin, s.Args()...)
 	cmd.Dir = s.Dir
 	cmd.Env = r.env()
+	if s.piped() {
+		cmd.Stdin = strings.NewReader(s.Prompt)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()

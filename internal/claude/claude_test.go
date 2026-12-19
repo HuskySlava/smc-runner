@@ -129,6 +129,33 @@ func TestRun(t *testing.T) {
 	}
 }
 
+// A prompt too long for one argument goes in through stdin.
+func TestLongPromptIsPiped(t *testing.T) {
+	dir := t.TempDir()
+	bin, got := filepath.Join(dir, "claude"), filepath.Join(dir, "stdin")
+	script := "#!/bin/sh\ncat > " + got + "\necho '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("0123456789", maxArgPrompt/10) + "!"
+	for _, prompt := range []string{"short", long} {
+		s := Step{Dir: dir, Prompt: prompt}
+		args := s.Args()
+		res, err := Runner{Bin: bin}.Run(context.Background(), s)
+		if err != nil || res.Text != "ok" {
+			t.Fatalf("run: %+v %v", res, err)
+		}
+		in, _ := os.ReadFile(got)
+		if prompt == long {
+			if args[len(args)-1] != pipedNote || string(in) != long {
+				t.Fatalf("long prompt: last argument %.40q, %d bytes on stdin", args[len(args)-1], len(in))
+			}
+		} else if args[len(args)-1] != prompt || len(in) != 0 {
+			t.Fatalf("short prompt: last argument %q, stdin %q", args[len(args)-1], in)
+		}
+	}
+}
+
 func TestEnvCantBringSecretsBack(t *testing.T) {
 	t.Setenv("SMC_TEST_PLAIN", "plain")
 	for _, name := range []string{secret.JiraToken, secret.BitbucketToken} {
