@@ -500,12 +500,13 @@ func TestChanged(t *testing.T) {
 		t.Fatal("opening is not a change")
 	}
 
-	// Without the store's own signals, only the start and the stop are left.
+	// Without the store's own signals, these are left: the task's start and
+	// stop, and between them the start and end of the plan and its review.
 	p.Store.OnChange = nil
 	p.Tick(context.Background())
 	p.wg.Wait()
-	if !slices.Equal(calls, []int{1, 0}) {
-		t.Fatalf("running at each signal: %v, want the start and the stop", calls)
+	if !slices.Equal(calls, []int{1, 1, 1, 1, 1, 0}) {
+		t.Fatalf("running at each signal: %v, want the start, two per step, and the stop", calls)
 	}
 	p.Store.OnChange = p.changed
 	settle(t, p)

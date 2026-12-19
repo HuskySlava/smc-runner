@@ -46,8 +46,13 @@ type Engine struct {
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error
 
+	// OnStep, if set, is called when Claude starts or stops working on a step.
+	// Set it before the first Advance. It must not block.
+	OnStep func()
+
 	outMu      sync.Mutex
 	mergeLocks sync.Map // repo dir → *sync.Mutex: one merge at a time per repo
+	current    sync.Map // task id → Current
 
 	waitMu  sync.Mutex
 	waiting map[string]Waiting // task id → what its step waits for now
@@ -56,6 +61,28 @@ type Engine struct {
 // Waiting is what a task's step waits for before it can go on.
 type Waiting struct {
 	Until time.Time // when the Claude usage limit resets; zero = waits for a free slot
+}
+
+// Current is the step Claude is working on for a task.
+type Current struct {
+	Step, LogPath, Dir string
+	Start              time.Time
+}
+
+// Current returns the task's step if Claude is working on it right now: not
+// while the task waits for usage or a slot, and not during the checks.
+func (e *Engine) Current(id string) (Current, bool) {
+	c, ok := e.current.Load(id)
+	if !ok {
+		return Current{}, false
+	}
+	return c.(Current), true
+}
+
+func (e *Engine) stepChanged() {
+	if e.OnStep != nil {
+		e.OnStep()
+	}
 }
 
 const verdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","decline"]},"summary":{"type":"string"},"comments":{"type":"array","items":{"type":"string"}}},"required":["verdict","summary","comments"]}`
@@ -822,7 +849,11 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 		}
 		e.say("%s: %s (%s)…", id, step, st.Model)
 		start := e.Now()
+		e.current.Store(id, Current{Step: step, LogPath: st.LogPath, Dir: st.Dir, Start: start})
+		e.stepChanged()
 		res, err := e.Claude.Run(ctx, st)
+		e.current.Delete(id)
+		e.stepChanged()
 		e.release()
 		if res != nil {
 			e.Usage.update(res.RateLimit, e.Now())

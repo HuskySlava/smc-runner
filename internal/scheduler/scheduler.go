@@ -144,6 +144,7 @@ func Open(dir string, sh Shared) (*Project, error) {
 	e := &pipeline.Engine{
 		Proj: cfg, Store: st, Claude: sh.Claude, Hosts: sh.Hosts, Jira: sh.Jira, Usage: sh.Usage,
 		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep, Now: sh.Now,
+		OnStep: p.changed,
 	}
 	if cfg.MaxParallel > 0 {
 		e.Slots = append(e.Slots, pipeline.NewLimiter(cfg.MaxParallel))

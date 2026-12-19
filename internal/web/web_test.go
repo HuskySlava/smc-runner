@@ -59,6 +59,11 @@ const evilTitle = `</script><img src=x onerror=alert(1)>`
 
 func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 	t.Helper()
+	return setupWith(t, stubClaude{})
+}
+
+func setupWith(t *testing.T, cl pipeline.Claude) (*Server, http.Handler, *scheduler.Hub) {
+	t.Helper()
 	root := t.TempDir()
 	proj := filepath.Join(root, "shop")
 	repo := filepath.Join(proj, "app")
@@ -86,7 +91,7 @@ func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
-		Claude: stubClaude{}, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Jira: &stubJira{}, Usage: usage,
+		Claude: cl, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Jira: &stubJira{}, Usage: usage,
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
