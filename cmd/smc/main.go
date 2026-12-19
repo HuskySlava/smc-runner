@@ -31,6 +31,7 @@ import (
 	"smc-runner/internal/config"
 	"smc-runner/internal/github"
 	"smc-runner/internal/jira"
+	"smc-runner/internal/notify"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -54,6 +55,7 @@ const usage = `smc - run coding tasks through Claude Code
   smc jira    <KEY>                     show a Jira issue and where it can move (changes nothing)
   smc jira add <KEY> [-repo name] [-project dir]
                                         create a task file linked to the issue, in the current project
+  smc notify-test                       send a sample desktop notification
 
 Flags go before the arguments (for "jira add" also after them). Global config: ` + "%s" + `
 `
@@ -125,6 +127,10 @@ func main() {
 			break
 		}
 		err = need(args, 1, func() error { return jiraIssue(*cfgPath, args[0], os.Stdout) })
+	case "notify-test":
+		err = need(args, 0, func() error {
+			return notify.Desktop{}.Send("smc: test notification", "Notifications work.")
+		})
 	default:
 		fmt.Fprintf(os.Stderr, usage, config.GlobalPath())
 		os.Exit(2)
@@ -815,6 +821,16 @@ func serve(cfgPath, addr string) error {
 	hub := &scheduler.Hub{GlobalPath: cfgPath, Shared: sh}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if g.Notifications.Enabled {
+		n := &scheduler.Notices{
+			Notifier: notify.NewAsync(ctx, notify.Desktop{}, func(format string, a ...any) {
+				fmt.Fprintf(os.Stderr, "warning: "+format+"\n", a...)
+			}),
+			UsageStep: g.Notifications.UsageStep,
+		}
+		sh.Usage.OnReading, sh.Usage.OnPause, sh.Usage.OnResume = n.Reading, n.Paused, n.Resumed
+		hub.Notices = n
+	}
 	hub.Start(ctx, g.Projects)
 	for dir, e := range hub.Errors() {
 		fmt.Fprintf(os.Stderr, "warning: %s: %s\n", dir, e)

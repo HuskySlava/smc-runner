@@ -22,6 +22,9 @@ claude:
 limits:
   max_parallel: 3      # AI steps at once, across all projects
   usage_pause_at: 0.6  # pause new steps when the 5h or 7d window reaches 60%
+notifications:         # desktop notifications from `smc serve`
+  enabled: true
+  usage_step: 5        # percent; 0 = no usage notifications
 jira:                  # see "Jira (optional)"
   url: https://company.atlassian.net
   email: me@company.com
@@ -144,11 +147,26 @@ smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal ap
 
 On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports.
 
+A project's page shows a gantt with one row per task, including its Jira and PR links. Left of the "now" line is what the task did, right of it what it is doing, whether it needs you, or what it waits for before it starts. Hover over a bar for its times, and zoom to the last 1h, 6h, 24h or everything. A grey band is time when smc wasn't running.
+
 When you decline, your note wins over the step's default rules and is read literally ("5 lines" means the whole plan is 5 lines). Every later step and AI review sees it. The task page keeps every plan version and what caused it; "Start from" loads an old version back into the editor.
 
 `project.yaml` sets the checks per repo, the commit format (`{id} - {title} - {summary}`), retry limits, the model per step, and `approvals: {plan: auto, code: auto}` to skip your gates.
 
 Stop with Ctrl-C at any time. Running it again continues where it stopped.
+
+## Notifications
+
+While `smc serve` runs, it shows a desktop notification (macOS and Linux) when:
+
+- tasks start needing you: a plan or PR to approve, stuck, or can't be scheduled. Tasks within a few seconds share one notification.
+- a whole gantt is finished: every task is merged or cancelled.
+- work pauses on the Claude usage limit (with the time it continues), and when it resumes.
+- Claude usage passes another `usage_step` percent of the 5-hour or the weekly limit.
+
+What already waits for you when smc starts is not repeated.
+
+`smc notify-test` sends a sample, or prints why it can't. Linux needs `notify-send` (package `libnotify-bin` or `libnotify`). On macOS, if the command succeeds but nothing shows, allow notifications for Script Editor in System Settings → Notifications.
 
 ## Safety
 

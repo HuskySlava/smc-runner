@@ -35,6 +35,7 @@ document.addEventListener("input", (ev) => { if (ev.target.closest("form[data-tr
         const next = doc.getElementById(el.id);
         if (next && next.innerHTML !== el.innerHTML) el.innerHTML = next.innerHTML;
       });
+      document.dispatchEvent(new Event("smc:refresh")); // gantt.js redraws
       document.title = doc.title;
     } catch (e) { /* server restarting; try again next tick */ }
   }

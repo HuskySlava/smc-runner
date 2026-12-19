@@ -58,18 +58,17 @@ type jiraWait struct {
 
 // TaskView is a task as the UI sees it.
 type TaskView struct {
-	Task      *task.Task
-	State     *state.Task
-	Running   bool
-	Problem   string // can't be scheduled
-	Note      string // informational
-	Decision  bool   // my decision is recorded, not yet picked up
-	NeedsMe   bool   // waiting for me: a gate, stuck, or a problem
-	Blockers  []string
-	Depth     int // longest dependency chain above it, for the gantt
-	DependsOn []string
-	Jira      *JiraView // nil = no link
-	JiraWait  bool      // planning waits for Jira to answer
+	Task     *task.Task
+	State    *state.Task
+	Running  bool
+	Problem  string // can't be scheduled
+	Note     string // informational
+	Decision bool   // my decision is recorded, not yet picked up
+	NeedsMe  bool   // waiting for me: a gate, stuck, or a problem
+	Blockers []string
+	Depth    int       // longest dependency chain above it, for the gantt
+	Jira     *JiraView // nil = no link
+	JiraWait bool      // planning waits for Jira to answer
 }
 
 // JiraView is a task's Jira issue as the UI sees it.
@@ -231,6 +230,7 @@ func (p *Project) Tick(ctx context.Context) {
 			}
 		} else if why := pipeline.JiraBlocked(t, s, jc); why != "" {
 			s.StuckFrom, s.State, s.Reason = s.State, state.NeedsMe, why
+			s.NeedsMeAt = p.now()
 			if err := p.Store.Put(s); err != nil {
 				p.log.add("error: " + err.Error())
 				continue
@@ -555,7 +555,7 @@ func (p *Project) Snapshot() Snapshot {
 		if err != nil {
 			s = &state.Task{ID: t.ID, State: "error: " + err.Error()}
 		}
-		v := TaskView{Task: t, State: s, Running: running[t.ID], Problem: problems[t.ID], Depth: depth[t.ID], DependsOn: t.DependsOn}
+		v := TaskView{Task: t, State: s, Running: running[t.ID], Problem: problems[t.ID], Depth: depth[t.ID]}
 		if v.Running {
 			snap.Running++
 		}

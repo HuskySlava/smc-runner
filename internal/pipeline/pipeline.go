@@ -93,6 +93,12 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 		case err != nil:
 			return s, err
 		}
+		if s.State != before {
+			switch s.State {
+			case state.PlanApproval, state.CodeApproval, state.NeedsMe:
+				s.NeedsMeAt = e.Now()
+			}
+		}
 		if err := e.Store.Put(s); err != nil {
 			return s, err
 		}
@@ -822,12 +828,8 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 					at = e.Now().Add(15 * time.Minute)
 				}
 				e.say("%s: usage limit hit; waiting until %s", id, at.Format("Jan 2 15:04"))
-				e.Usage.recordHit(LimitHit{At: e.Now(), Until: at, Why: "limit hit"})
 				e.Store.Event(id, "usage", "limit hit; waiting until "+at.Format(time.RFC3339))
-				stop := e.startWait(id, waitUsage)
-				err := e.Sleep(ctx, at.Sub(e.Now())+time.Minute)
-				stop()
-				if err != nil {
+				if err := e.pause(ctx, id, at, "limit hit"); err != nil {
 					return nil, err
 				}
 				continue
@@ -853,13 +855,21 @@ func (e *Engine) waitForUsage(ctx context.Context, id string) error {
 		return nil
 	}
 	e.say("usage %s at or over %.0f%%; pausing until %s", why, e.Usage.PauseAt*100, until.Format("Jan 2 15:04"))
-	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why + " over pause level"})
-	defer e.startWait(id, waitUsage)()
-	if err := e.Sleep(ctx, until.Sub(e.Now())+time.Minute); err != nil {
+	if err := e.pause(ctx, id, until, why+" over pause level"); err != nil {
 		return err
 	}
 	e.Usage.clear()
 	return nil
+}
+
+// pause makes the task sleep until a minute after the usage resets.
+func (e *Engine) pause(ctx context.Context, id string, until time.Time, why string) error {
+	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why})
+	defer e.startWait(id, waitUsage)()
+	e.Usage.enter(until.Add(time.Minute))
+	err := e.Sleep(ctx, until.Sub(e.Now())+time.Minute)
+	e.Usage.leave(err == nil)
+	return err
 }
 
 // startWait records that the task's step can't go on; stop records the end.

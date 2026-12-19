@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,8 @@ func (stubHost) HumanComments(string, int, time.Time) ([]codehost.Comment, error
 func (stubHost) Mergeable(string, int) (bool, string, error)   { return true, "", nil }
 func (stubHost) SquashMerge(string, int, string, string) error { return nil }
 
+const evilTitle = `</script><img src=x onerror=alert(1)>`
+
 func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 	t.Helper()
 	root := t.TempDir()
@@ -77,7 +80,7 @@ func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 	os.MkdirAll(filepath.Join(smc, "tasks"), 0o755)
 	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {host: github}\n"), 0o644)
 	os.WriteFile(filepath.Join(smc, "tasks", "A.md"), []byte("---\nid: A\ntitle: First <b>\nrepo: app\n---\nDo A\n"), 0o644)
-	os.WriteFile(filepath.Join(smc, "tasks", "B.md"), []byte("---\nid: B\ntitle: Second\nrepo: app\ndepends_on: [A]\n---\nDo B\n"), 0o644)
+	os.WriteFile(filepath.Join(smc, "tasks", "B.md"), []byte("---\nid: B\ntitle: '"+evilTitle+"'\nrepo: app\ndepends_on: [A]\n---\nDo B\n"), 0o644)
 
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
@@ -101,6 +104,22 @@ func get(t *testing.T, h http.Handler, path string) (int, string) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w.Code, w.Body.String()
+}
+
+// ganttOn decodes the gantt's data on a project page: its tasks by id.
+func ganttOn(t *testing.T, body string) map[string]ganttTask {
+	t.Helper()
+	_, rest, ok := strings.Cut(body, `id="gantt-data" data-live>`)
+	raw, _, _ := strings.Cut(rest, "</script>")
+	var d ganttData
+	if err := json.Unmarshal([]byte(raw), &d); !ok || err != nil {
+		t.Fatalf("gantt data: %v\n%s", err, body)
+	}
+	tasks := map[string]ganttTask{}
+	for _, g := range d.Tasks {
+		tasks[g.ID] = g
+	}
+	return tasks
 }
 
 func post(h http.Handler, host, path string, form url.Values) *httptest.ResponseRecorder {
@@ -137,10 +156,25 @@ func TestPagesAndApproval(t *testing.T) {
 		t.Fatalf("titles must be escaped")
 	}
 	code, body = get(t, h, "/p/shop")
-	if code != 200 || !strings.Contains(body, "waits for blocker plans") || !strings.Contains(body, "after A") {
+	if code != 200 || strings.Contains(body, evilTitle) || strings.Contains(body, "<img") {
 		t.Fatalf("project %d:\n%s", code, body)
 	}
+	g := ganttOn(t, body)
+	if a := g["A"]; a.Icon != "you" || a.Live == nil || a.Live.Text != "plan needs you" || a.URL != "/p/shop/t/A" {
+		t.Fatalf("A: %+v", a)
+	}
+	if b := g["B"]; b.Title != evilTitle || b.Next == nil || b.Next.Text != "after A" {
+		t.Fatalf("B: %+v", b)
+	}
+	for _, want := range []string{`<main class="wide">`, "Activity", `id="gantt-empty" hidden>`, `<section id="gantt">`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q:\n%s", want, body)
+		}
+	}
 	code, body = get(t, h, "/p/shop/t/A")
+	if strings.Contains(body, `class="wide"`) || strings.Contains(body, "gantt.js") {
+		t.Fatalf("only the project page is wide and has the gantt:\n%s", body)
+	}
 	if code != 200 || !strings.Contains(body, "Approve the plan?") || !strings.Contains(body, "The plan") {
 		t.Fatalf("task %d:\n%s", code, body)
 	}
@@ -170,6 +204,11 @@ func TestPagesAndApproval(t *testing.T) {
 	}
 	waitState(t, hub, "A", state.CodeApproval)
 	waitState(t, hub, "B", state.PlanApproval) // planned ahead
+
+	_, body = get(t, h, "/p/shop")
+	if a := ganttOn(t, body)["A"]; a.PR == nil || *a.PR != (ganttPR{1, "https://github.com/x/y/pull/1"}) || len(a.Bars) == 0 {
+		t.Fatalf("A with a PR: %+v", a)
+	}
 
 	// The PR gate doesn't name a host: the repo may be on any.
 	_, body = get(t, h, "/p/shop/t/A")
@@ -203,6 +242,49 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.CodeApproval)
 	post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}})
 	waitState(t, hub, "A", state.Done)
+}
+
+func TestProjectPage(t *testing.T) {
+	s, h, hub := setup(t)
+
+	code, js := get(t, h, "/static/gantt.js")
+	if code != 200 || strings.Contains(js, "innerHTML") {
+		t.Fatalf("gantt.js %d; it must not write HTML", code)
+	}
+	if _, body := get(t, h, "/"); strings.Contains(body, `class="wide"`) {
+		t.Fatalf("home must not be wide:\n%s", body)
+	}
+
+	// Links and notes get onto the page.
+	v := view("J", state.CodeApproval)
+	v.Note = evilTitle
+	v.Jira = &scheduler.JiraView{Key: "CT-1", URL: "https://jira.example/browse/CT-1", Status: "In Progress"}
+	v.State.PRNumber, v.State.PRURL = 7, "https://github.com/x/y/pull/7"
+	var b strings.Builder
+	err := s.tmpl.ExecuteTemplate(&b, "project.html", page{Data: projectData{
+		Gantt: buildGantt("shop", []scheduler.TaskView{v}, scheduler.Timeline{}, false, false, time.Now())}})
+	if err != nil || strings.Contains(b.String(), "<img") {
+		t.Fatalf("%v\n%s", err, b.String())
+	}
+	g := ganttOn(t, b.String())["J"]
+	if g.Note != evilTitle || *g.Jira != (ganttJira{"CT-1", "https://jira.example/browse/CT-1", "In Progress"}) ||
+		*g.PR != (ganttPR{7, "https://github.com/x/y/pull/7"}) {
+		t.Fatalf("J: %+v", g)
+	}
+
+	// A broken task file is reported.
+	os.WriteFile(filepath.Join(config.SMCDir(hub.Project("shop").Dir()), "tasks", "bad.md"), []byte("nope"), 0o644)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, body := get(t, h, "/p/shop")
+		if strings.Contains(body, "Task files: ") && strings.Contains(body, "bad.md") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no load error:\n%s", body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // stubJira knows CT-1, which can't move, and CT-3, which moves once and then
@@ -311,6 +393,10 @@ func TestAddProject(t *testing.T) {
 	w = post(h, "localhost:7777", "/projects", url.Values{"token": {s.token}, "dir": {other}})
 	if loc := w.Header().Get("Location"); !strings.HasPrefix(loc, "/p/shop-2") {
 		t.Fatalf("want redirect to the new project, got %s", loc)
+	}
+	_, body := get(t, h, "/p/shop-2")
+	if !strings.Contains(body, `id="gantt-empty">No tasks.`) || !strings.Contains(body, `<section id="gantt" hidden>`) || len(ganttOn(t, body)) != 0 {
+		t.Fatalf("a project without tasks shows the hint:\n%s", body)
 	}
 	g, _ := config.LoadGlobal(hub.GlobalPath)
 	if len(g.Projects) != 1 || g.Projects[0] != other {
