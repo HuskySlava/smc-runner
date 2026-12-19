@@ -283,6 +283,9 @@ func TestJiraErrorAtPlanApproval(t *testing.T) {
 	v.fj.change(func() { v.fj.errs["CT-1"] = errNotFound })
 	v.recheck(t)
 	v.wantState(t, state.NeedsMe+": "+errNotFound.Error())
+	if at := v.view(t).State.NeedsMeAt; !at.Equal(v.clk.now()) { // else no notification
+		t.Fatalf("NeedsMeAt = %s, want %s", at, v.clk.now())
+	}
 
 	// Retry before the fix: it comes back, with a fresh look.
 	if err := v.p.Retry("J", ""); err != nil {

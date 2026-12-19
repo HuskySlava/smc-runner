@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"smc-runner/internal/config"
 )
@@ -15,7 +16,9 @@ import (
 type Hub struct {
 	GlobalPath string
 	Shared     Shared
+	Notices    *Notices // desktop notifications; nil = off
 
+	watched  chan struct{} // closed when watch ends; nil without Notices
 	mu       sync.Mutex
 	projects []*Project
 	cancel   map[*Project]context.CancelFunc
@@ -39,6 +42,29 @@ func (h *Hub) Start(ctx context.Context, dirs []string) {
 			h.errs[d] = err.Error()
 			h.mu.Unlock()
 		}
+	}
+	if h.Notices != nil {
+		h.watched = make(chan struct{})
+		go h.watch(ctx)
+	}
+}
+
+// watch looks for things to notify about until ctx ends. It runs apart from
+// the schedulers so it can't slow them down.
+func (h *Hub) watch(ctx context.Context) {
+	defer close(h.watched)
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		for _, p := range h.Projects() {
+			h.Notices.observe(p.Snapshot(), time.Now())
+		}
+		h.Notices.flush(time.Now())
 	}
 }
 
@@ -82,6 +108,9 @@ func (h *Hub) open(dir string) (*Project, error) {
 	base := p.Name
 	for i := 2; names[p.Name]; i++ {
 		p.Name = fmt.Sprintf("%s-%d", base, i)
+	}
+	if h.Notices != nil {
+		h.Notices.observe(p.Snapshot(), time.Now()) // the starting point, before anything moves
 	}
 	ctx, cancel := context.WithCancel(h.ctx)
 	done := make(chan struct{})
@@ -127,6 +156,9 @@ func (h *Hub) Errors() map[string]string {
 // Wait waits for every project to stop (after the ctx given to Start ends)
 // and closes their stores.
 func (h *Hub) Wait() {
+	if h.watched != nil {
+		<-h.watched // it reads the stores
+	}
 	for _, p := range h.Projects() {
 		h.mu.Lock()
 		done := h.done[p]

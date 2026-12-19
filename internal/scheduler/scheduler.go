@@ -220,6 +220,7 @@ func (p *Project) Tick(ctx context.Context) {
 			}
 		} else if why := pipeline.JiraBlocked(t, s, jc); why != "" {
 			s.StuckFrom, s.State, s.Reason = s.State, state.NeedsMe, why
+			s.NeedsMeAt = p.now()
 			if err := p.Store.Put(s); err != nil {
 				p.log.add("error: " + err.Error())
 				continue
