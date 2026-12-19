@@ -47,6 +47,17 @@ func TestLoadProjectErrors(t *testing.T) {
 	}
 }
 
+func TestRepoHost(t *testing.T) {
+	p, err := LoadProject(writeProject(t, "repos:\n  a: {host: github}\n  b: {host: bitbucket}\n  c: {}\n"))
+	if err != nil || p.Repos["a"].Host != "github" || p.Repos["b"].Host != "bitbucket" || p.Repos["c"].Host != "" {
+		t.Fatalf("got %+v %v", p, err)
+	}
+	_, err = LoadProject(writeProject(t, "repos:\n  app: {host: gitlab}\n"))
+	if err == nil || !strings.Contains(err.Error(), "repo app") || !strings.Contains(err.Error(), "gitlab") {
+		t.Fatalf("want an error naming the repo and the value, got %v", err)
+	}
+}
+
 func TestLoadGlobalMissing(t *testing.T) {
 	g, err := LoadGlobal(filepath.Join(t.TempDir(), "nope.yaml"))
 	if err != nil || g.Claude.Bin != "claude" || g.Limits.UsagePauseAt != 0.6 || g.Limits.MaxParallel != 3 {
@@ -81,6 +92,20 @@ func TestLoadGlobalNotifications(t *testing.T) {
 	os.WriteFile(path, []byte("notifications:\n  usage_step: -1\n"), 0o644)
 	if _, err := LoadGlobal(path); err == nil {
 		t.Error("want an error for a negative step")
+	}
+}
+
+func TestLoadGlobalJira(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	os.WriteFile(path, []byte("jira:\n  url: https://company.atlassian.net\n  email: me@company.com\n"), 0o644)
+	g, err := LoadGlobal(path)
+	if err != nil || g.Jira.URL != "https://company.atlassian.net" || g.Jira.Email != "me@company.com" {
+		t.Fatalf("got %+v %v", g, err)
+	}
+	os.WriteFile(path, []byte("projects: [/a]\n"), 0o644)
+	g, err = LoadGlobal(path)
+	if err != nil || g.Jira.URL != "" || g.Jira.Email != "" || g.Claude.Bin != "claude" || g.Limits.MaxParallel != 3 {
+		t.Fatalf("without jira: got %+v %v", g, err)
 	}
 }
 

@@ -12,9 +12,10 @@ import (
 	"time"
 
 	"smc-runner/internal/claude"
+	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
-	"smc-runner/internal/github"
+	"smc-runner/internal/secret"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
 )
@@ -63,9 +64,10 @@ type fakeHost struct {
 	created, readied, merged int
 	comments                 []string
 	subject                  string
-	human                    []github.Comment
+	human                    []codehost.Comment
 }
 
+func (h *fakeHost) Check() error { return nil }
 func (h *fakeHost) CreateDraftPR(_, _, _, _, _ string) (int, string, bool, error) {
 	h.created++
 	return 1, "https://github.com/me/repo/pull/1", true, nil
@@ -75,7 +77,7 @@ func (h *fakeHost) Comment(_ string, _ int, body string) error {
 	return nil
 }
 func (h *fakeHost) MarkReady(string, int) error { h.readied++; return nil }
-func (h *fakeHost) HumanComments(string, int, time.Time) ([]github.Comment, error) {
+func (h *fakeHost) HumanComments(string, int, time.Time) ([]codehost.Comment, error) {
 	return h.human, nil
 }
 func (h *fakeHost) Mergeable(string, int) (bool, string, error) {
@@ -120,7 +122,7 @@ func newEnv(t *testing.T, checks []string) *env {
 	run(repo, "push", "-q", "origin", "main")
 
 	os.MkdirAll(config.SMCDir(proj), 0o755)
-	cfg := "repos:\n  app:\n    checks: [" + strings.Join(checks, ", ") + "]\n"
+	cfg := "repos:\n  app:\n    host: github\n    checks: [" + strings.Join(checks, ", ") + "]\n"
 	os.WriteFile(filepath.Join(config.SMCDir(proj), "project.yaml"), []byte(cfg), 0o644)
 	p, err := config.LoadProject(proj)
 	if err != nil {
@@ -151,7 +153,7 @@ func newEnv(t *testing.T, checks []string) *env {
 		},
 	}}
 	host := &fakeHost{}
-	e := &Engine{Proj: p, Store: st, Claude: fc, Host: host, Sleep: func(context.Context, time.Duration) error { return nil }}
+	e := &Engine{Proj: p, Store: st, Claude: fc, Hosts: codehost.Hosts{codehost.GitHub: host}, Sleep: func(context.Context, time.Duration) error { return nil }}
 	tk := &task.Task{ID: "SA-1", Title: "CLI", Repo: "app", Body: "Add a flag."}
 	return &env{e: e, t: tk, fc: fc, host: host}
 }
@@ -244,11 +246,35 @@ func TestChecksFailThenFix(t *testing.T) {
 	}
 }
 
+func TestChecksDontGetSecrets(t *testing.T) {
+	v := newEnv(t, nil)
+	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv("SMC_TEST_PLAIN", "still-here")
+	dir := t.TempDir()
+	out, err := v.e.runCheck("SA-1", dir, "env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, _ := filepath.Glob(filepath.Join(v.e.taskDir("logs", "SA-1"), "*-check.log"))
+	if len(logs) != 1 {
+		t.Fatalf("logs = %v", logs)
+	}
+	log, _ := os.ReadFile(logs[0])
+	for _, s := range []string{out, string(log)} {
+		if strings.Contains(s, secret.JiraToken) || strings.Contains(s, "tok-should-not-leak") {
+			t.Errorf("token reached the check:\n%s", s)
+		}
+		if !strings.Contains(s, "SMC_TEST_PLAIN=still-here") || !strings.Contains(s, "PWD="+dir) {
+			t.Errorf("the rest of the environment should stay:\n%s", s)
+		}
+	}
+}
+
 func TestHumanCodeDeclineUsesPRComments(t *testing.T) {
 	v := newEnv(t, nil)
 	v.e.Proj.Approvals.Plan = "auto"
 	v.advance(t, state.CodeApproval)
-	v.host.human = []github.Comment{{Body: "rename x", Path: "feature.go", Line: 2}}
+	v.host.human = []codehost.Comment{{Body: "rename x", Path: "feature.go", Line: 2}}
 	v.decide(state.CodeApproval, false, "see comments")
 	v.advance(t, state.CodeApproval)
 	var fix *claude.Step
@@ -478,6 +504,37 @@ func TestUnknownDependency(t *testing.T) {
 	}
 }
 
+func TestUnsupportedHostGoesToMe(t *testing.T) {
+	for _, c := range []struct{ origin, from, want string }{
+		{"https://bitbucket.org/me/repo.git", state.New, "bitbucket is not supported yet"},
+		{"git@work-github:me/repo.git", state.New, `unknown code host "work-github"`},
+		{"https://bitbucket.org/me/repo.git", state.Planning, "bitbucket is not supported yet"}, // a re-plan skips setup
+	} {
+		v := newEnv(t, nil)
+		t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull) // no insteadOf rewrites
+		v.e.Proj.Repos["app"] = config.Repo{}
+		repo := v.e.repoDir(v.t)
+		if _, err := git.Run(repo, "remote", "set-url", "origin", c.origin); err != nil {
+			t.Fatal(err)
+		}
+		s, err := v.e.Store.Get(v.t.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.State, s.Worktree = c.from, repo
+		if err := v.e.Store.Put(s); err != nil {
+			t.Fatal(err)
+		}
+		s = v.advance(t, state.NeedsMe)
+		if s.StuckFrom != c.from || !strings.Contains(s.Reason, "repo app: "+c.want) {
+			t.Fatalf("%s: from %s, reason %q", c.origin, s.StuckFrom, s.Reason)
+		}
+		if len(v.fc.calls) != 0 {
+			t.Fatalf("%s: no AI step should run, got %d", c.origin, len(v.fc.calls))
+		}
+	}
+}
+
 // pushToMain commits a change to the origin main from a separate clone.
 func pushToMain(t *testing.T, v *env, file, content string) {
 	t.Helper()
@@ -538,7 +595,7 @@ func TestConflictResolvedNeedsApprovalAgain(t *testing.T) {
 func TestConflictLeftOverGoesToMe(t *testing.T) {
 	v := newEnv(t, nil)
 	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
-	v.e.Proj.Repos["app"] = config.Repo{}
+	v.e.Proj.Repos["app"] = config.Repo{Host: "github"}
 	// Someone conflicts before the merge: push to main during the review.
 	pushed := false
 	v.fc.byStep["code_review"] = func(claude.Step, int) *claude.Result {

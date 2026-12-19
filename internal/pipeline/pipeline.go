@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"smc-runner/internal/claude"
+	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
-	"smc-runner/internal/github"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
 	"smc-runner/prompts"
@@ -32,7 +32,7 @@ type Engine struct {
 	Proj   *config.Project
 	Store  *state.Store
 	Claude Claude
-	Host   github.Host
+	Hosts  codehost.Hosts
 	Out    io.Writer // progress lines
 	Usage  *Usage    // shared by all projects; nil = no pausing
 	Slots  []Limiter // AI steps wait for a slot in each (global, project)
@@ -147,7 +147,7 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	case state.CodeReview:
 		return false, e.codeReview(ctx, t, s)
 	case state.CodeApproval:
-		return e.codeApproval(s)
+		return e.codeApproval(t, s)
 	case state.Merging:
 		return false, e.merge(ctx, t, s)
 	}
@@ -193,6 +193,20 @@ func (e *Engine) startCoding(s *state.Task) error {
 
 func (e *Engine) repoDir(t *task.Task) string { return filepath.Join(e.Proj.Dir, t.Repo) }
 
+// host returns the code host of the task's repo. An unknown or unsupported
+// one sends t to me.
+func (e *Engine) host(t *task.Task) (codehost.Host, error) {
+	name, err := codehost.Name(e.repoDir(t), e.Proj.Repos[t.Repo].Host)
+	if err != nil {
+		return nil, stuck("repo %s: %v", t.Repo, err)
+	}
+	h, err := e.Hosts.Get(name)
+	if err != nil {
+		return nil, stuck("repo %s: %v", t.Repo, err)
+	}
+	return h, nil
+}
+
 func (e *Engine) taskDir(kind, id string) string {
 	return filepath.Join(config.SMCDir(e.Proj.Dir), kind, id)
 }
@@ -207,6 +221,9 @@ func (e *Engine) setup(t *task.Task, s *state.Task) error {
 	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil {
 		return stuck("%s is not a git repo", repo)
 	}
+	if _, err := e.host(t); err != nil {
+		return err
+	}
 	s.Branch = "smc/" + t.ID
 	s.Worktree = filepath.Join(config.SMCDir(e.Proj.Dir), "worktrees", t.ID)
 	if err := git.Fetch(repo); err != nil {
@@ -220,6 +237,10 @@ func (e *Engine) setup(t *task.Task, s *state.Task) error {
 }
 
 func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
+	// Re-plans skip setup: don't spend a plan on a host that can't be used.
+	if _, err := e.host(t); err != nil {
+		return err
+	}
 	sp, err := e.stepPrompt(config.StepPlan, "plan.md")
 	if err != nil {
 		return err
@@ -447,8 +468,12 @@ func (e *Engine) checks(t *task.Task, s *state.Task) error {
 		return stuck("push: %v", err)
 	}
 	if s.PRNumber == 0 {
+		host, err := e.host(t)
+		if err != nil {
+			return err
+		}
 		plan, _ := os.ReadFile(e.planPath(t.ID))
-		n, url, draft, err := e.Host.CreateDraftPR(s.Worktree, e.Proj.BaseBranch, s.Branch,
+		n, url, draft, err := host.CreateDraftPR(s.Worktree, e.Proj.BaseBranch, s.Branch,
 			t.ID+" - "+t.Title, "Plan:\n\n"+string(plan))
 		if err != nil {
 			return stuck("create PR: %v", err)
@@ -464,6 +489,10 @@ func (e *Engine) checks(t *task.Task, s *state.Task) error {
 }
 
 func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) error {
+	host, err := e.host(t)
+	if err != nil {
+		return err
+	}
 	sp, err := e.stepPrompt(config.StepCodeReview, "code-review.md")
 	if err != nil {
 		return err
@@ -478,13 +507,13 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 	if err != nil {
 		return err
 	}
-	if err := e.Host.Comment(s.Worktree, s.PRNumber, reviewComment(v)); err != nil {
+	if err := host.Comment(s.Worktree, s.PRNumber, reviewComment(v)); err != nil {
 		return stuck("post review comment: %v", err)
 	}
 	if v.Verdict == "approve" {
 		s.CodeRounds = 0
 		if s.ReadyAt.IsZero() {
-			if err := e.Host.MarkReady(s.Worktree, s.PRNumber); err != nil {
+			if err := host.MarkReady(s.Worktree, s.PRNumber); err != nil {
 				return stuck("mark PR ready: %v", err)
 			}
 		}
@@ -501,7 +530,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 	return nil
 }
 
-func (e *Engine) codeApproval(s *state.Task) (bool, error) {
+func (e *Engine) codeApproval(t *task.Task, s *state.Task) (bool, error) {
 	if e.Proj.Approvals.Code == "auto" {
 		s.State = state.Merging
 		return false, nil
@@ -515,7 +544,11 @@ func (e *Engine) codeApproval(s *state.Task) (bool, error) {
 		s.State = state.Merging
 		return false, nil
 	}
-	cs, err := e.Host.HumanComments(s.Worktree, s.PRNumber, s.ReadyAt)
+	host, err := e.host(t)
+	if err != nil {
+		return false, err
+	}
+	cs, err := host.HumanComments(s.Worktree, s.PRNumber, s.ReadyAt)
 	if err != nil {
 		return false, stuck("read PR comments: %v", err)
 	}
@@ -524,7 +557,7 @@ func (e *Engine) codeApproval(s *state.Task) (bool, error) {
 		fb = append(fb, d.Message)
 	}
 	if len(cs) > 0 {
-		fb = append(fb, "PR comments:\n"+github.Format(cs))
+		fb = append(fb, "PR comments:\n"+codehost.Format(cs))
 	}
 	if len(fb) == 0 {
 		fb = append(fb, "(Declined with no message and no new PR comments. Re-check the change against the task.)")
@@ -537,13 +570,17 @@ func (e *Engine) codeApproval(s *state.Task) (bool, error) {
 }
 
 func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
+	host, err := e.host(t)
+	if err != nil {
+		return err
+	}
 	repo := e.repoDir(t)
 	lock, _ := e.mergeLocks.LoadOrStore(repo, &sync.Mutex{})
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
 
 	// Restart after the merge went through: just finish up.
-	if _, status, err := e.Host.Mergeable(repo, s.PRNumber); err == nil && strings.HasPrefix(status, "MERGED") {
+	if _, status, err := host.Mergeable(repo, s.PRNumber); err == nil && strings.HasPrefix(status, "MERGED") {
 		e.say("%s: PR already merged; cleaning up", t.ID)
 		e.cleanup(t, s)
 		return nil
@@ -584,7 +621,7 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 
 	var status string
 	for i := range 5 {
-		ok, st, err := e.Host.Mergeable(repo, s.PRNumber)
+		ok, st, err := host.Mergeable(repo, s.PRNumber)
 		if err != nil {
 			return stuck("check mergeable: %v", err)
 		}
@@ -599,7 +636,7 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 			return err
 		}
 	}
-	if err := e.Host.SquashMerge(repo, s.PRNumber, subject, ""); err != nil {
+	if err := host.SquashMerge(repo, s.PRNumber, subject, ""); err != nil {
 		return stuck("merge (%s): %v", status, err)
 	}
 	e.say("%s: merged as %q", t.ID, subject)

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
+
+	"smc-runner/internal/codehost"
 )
 
 // Global is ~/.config/smc-runner/config.yaml (or $XDG_CONFIG_HOME/...).
@@ -24,6 +26,11 @@ type Global struct {
 		Enabled   bool `yaml:"enabled"`    // default true
 		UsageStep int  `yaml:"usage_step"` // percent, default 5; 0 = no usage notifications
 	} `yaml:"notifications"`
+	// Optional. The token comes only from the env var SMC_JIRA_TOKEN.
+	Jira struct {
+		URL   string `yaml:"url"` // e.g. https://company.atlassian.net
+		Email string `yaml:"email"`
+	} `yaml:"jira"`
 	Projects []string `yaml:"projects"`
 }
 
@@ -39,6 +46,7 @@ type Step struct {
 // Repo is one repo folder inside the project.
 type Repo struct {
 	Checks []string `yaml:"checks"` // shell commands run in the worktree after coding
+	Host   string   `yaml:"host"`   // "github" or "bitbucket"; default: told from origin
 }
 
 // Project is <project>/.smc/project.yaml.
@@ -167,6 +175,11 @@ func LoadProject(dir string) (*Project, error) {
 	for _, v := range []string{p.Approvals.Plan, p.Approvals.Code} {
 		if v != "manual" && v != "auto" {
 			return nil, fmt.Errorf("project.yaml: approvals must be manual or auto, got %q", v)
+		}
+	}
+	for name, r := range p.Repos {
+		if r.Host != "" && r.Host != codehost.GitHub && r.Host != codehost.Bitbucket {
+			return nil, fmt.Errorf("project.yaml: repo %s: host must be github or bitbucket, got %q", name, r.Host)
 		}
 	}
 	return p, nil
