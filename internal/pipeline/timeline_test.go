@@ -301,6 +301,55 @@ func TestPhases(t *testing.T) {
 				review 30 - plan`,
 		},
 		{
+			name: "paused before the checks",
+			events: `0 state coding
+				5 state checks
+				40 state code_review`,
+			waits: `5.1 30 paused by you`,
+			want: `code 0 5
+				tests 5 5.1
+				wait 5.1 30 paused by you
+				tests 30 40
+				review 40 - code`,
+		},
+		{
+			name: "paused at a decided gate",
+			events: `0 state plan_approval
+				40 state plan_approved
+				40 state coding`,
+			waits: `10 40 paused by you`,
+			want: `you 0 10 plan
+				wait 10 40 paused by you
+				code 40 -`,
+		},
+		{
+			name:     "paused after the blockers merged",
+			events:   `0 state plan_approved`,
+			waits:    `20 - paused by you`,
+			blockers: `10 A`,
+			want: `wait 0 10 for A to merge
+				wait 20 - paused by you`,
+		},
+		{
+			name:   "paused across an smc restart",
+			events: `0 state checks`,
+			waits:  `5 - paused by you`,
+			off:    `10 30`,
+			want: `tests 0 5
+				wait 5 10 paused by you
+				wait 30 - paused by you`,
+		},
+		{
+			name: "re-planned while paused",
+			events: `0 state plan_approval
+				20 stale task file changed`,
+			waits: `10 30 paused by you`,
+			want: `you 0 10 plan
+				wait 10 20 paused by you
+				wait 20 30 paused by you
+				plan 30 -`,
+		},
+		{
 			name: "smc off in the middle of a step",
 			events: `0 state coding
 				50 state checks`,

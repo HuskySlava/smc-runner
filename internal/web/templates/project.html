@@ -4,6 +4,7 @@
   <h1>{{.Snap.Name}}</h1>
   <span class="muted small">{{.Snap.Dir}} · approvals: {{.Approvals}}</span>
   <span class="grow"></span>
+  <span id="pause" data-live>{{if not .Snap.Pause}}<form method="post" action="/p/{{.Snap.Name}}/pause"><input type="hidden" name="token" value="{{$.Token}}"><button title="Start nothing new; running steps finish">Pause</button></form>{{end}}</span>
   <a href="/p/{{.Snap.Name}}/report">report</a>
 </div>
 {{with .Snap.LoadErr}}<p class="flash err">Task files: {{.}}</p>{{end}}

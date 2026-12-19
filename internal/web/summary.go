@@ -1,6 +1,8 @@
 package web
 
 import (
+	"fmt"
+	"net/url"
 	"time"
 
 	"smc-runner/internal/pipeline"
@@ -71,6 +73,29 @@ func (s *Server) usage() (usageData, []pipeline.LimitHit) {
 type banner struct {
 	Class string // a colour family from app.css
 	Text  string
+
+	// If Action is set, a button posts to it.
+	Action, Button, Token string
+}
+
+// pauseBanner says that the project is paused or not started, or is nil. The
+// caller sets the Token.
+func pauseBanner(snap scheduler.Snapshot, now time.Time) *banner {
+	if snap.Pause == nil {
+		return nil
+	}
+	b := &banner{Class: "idle", Action: "/p/" + url.PathEscape(snap.Name) + "/resume"}
+	if snap.Pause.New {
+		b.Text, b.Button = "Not started yet. Check the plan, then press Start", "Start"
+		return b
+	}
+	b.Text, b.Button = "Paused by you since "+clock(snap.Pause.Since, now), "Resume"
+	if n := snap.Running; n == 1 {
+		b.Text += " · 1 step still finishing"
+	} else if n > 1 {
+		b.Text += fmt.Sprintf(" · %d steps still finishing", n)
+	}
+	return b
 }
 
 // limitBanner says that tasks wait for the Claude limit, or is nil. With

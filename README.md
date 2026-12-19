@@ -143,8 +143,13 @@ repos:
 ```sh
 smc serve                    # every project + web page at http://127.0.0.1:7777
 smc run <project>            # one project, in the terminal
+smc pause | resume <project> # stop starting new work; go on (also while smc serve runs)
 smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal approvals
 ```
+
+**A new project starts paused.** Its page shows the gantt and any problems, such as an unknown dependency, and nothing runs until you press **Start** (or use `smc resume`). You can add, edit and remove task files meanwhile. `smc run` starts a new project right away, the whole project even if you name one task. A project that already has a history isn't paused by an upgrade.
+
+**Pause** on a project's page is a brake: nothing new starts, not even a merge. What already runs finishes and is saved: an AI step, or the checks with the push and draft PR after them. Then each task stops, and after **Resume** it goes on exactly where it was. You can still approve, decline, retry and cancel; approvals are picked up after Resume. The pause survives a restart, and other projects keep running. `smc run` on a project you paused says so and stops. A pause at the very moment of a merge can come too late for that merge.
 
 On a public repo, plans (in the PR description) and AI reviews (PR comments) are public too.
 

@@ -150,7 +150,7 @@ func buildGantt(proj string, tasks []scheduler.TaskView, tl scheduler.Timeline, 
 		}
 		// Not v.NeedsMe: a cancelled blocker sets that too.
 		gateNeedsMe := gate != "" && !v.Decision && !auto
-		t.Bars = ganttBars(phases, gateNeedsMe, auto, v.JiraWait)
+		t.Bars = ganttBars(phases, gateNeedsMe, auto, v.JiraWait && !v.Paused)
 		t.show(v, phases, tl.Off, gate, gateNeedsMe, waitText(v, now))
 		// Only next to a label that says so: see gateNeedsMe.
 		if t.Live != nil && (t.Live.Style == "you" || t.Live.Style == "bad") {
@@ -224,6 +224,12 @@ func (t *ganttTask) show(v scheduler.TaskView, phases []pipeline.Phase, off []pi
 	case gateNeedsMe:
 		t.Icon, t.IconLabel = "you", "needs you"
 		t.Live = &ganttLive{Style: "you", Text: gate + " needs you", Since: waiting(pipeline.KindYou)}
+	case v.Paused && (works || gate != ""):
+		t.Icon, t.IconLabel = "wait", "waiting"
+		t.Live = &ganttLive{Style: "muted", Text: state.PausedByYou}
+		if open.Note == state.PausedByYou {
+			t.Live.Since = waiting(pipeline.KindWait)
+		}
 	case gate != "" && v.Decision:
 		t.Icon, t.IconLabel = "run", "running"
 		t.Live = &ganttLive{Style: "run", Text: "decided, picking up"}

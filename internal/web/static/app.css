@@ -49,6 +49,7 @@ h2 { font-size: 15px; margin: 26px 0 10px; }
 .flash { padding: 8px 12px; border-radius: 6px; background: var(--ok-bg); color: var(--ok); }
 .flash.err { background: var(--bad-bg); color: var(--bad); }
 .banner { padding: 8px 12px; border-radius: 6px; border: 1px solid var(--line); }
+div.banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 14px 0; }
 table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-weight: 600; color: var(--muted); font-size: 12px; }

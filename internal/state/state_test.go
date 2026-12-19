@@ -298,6 +298,104 @@ func TestOpenOldStore(t *testing.T) {
 	}
 }
 
+func TestPause(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopen := func() {
+		t.Helper()
+		s.Close()
+		s, err = Open(path)
+		check(err)
+	}
+	want := func(want *Pause) {
+		t.Helper()
+		got, err := s.Paused()
+		check(err)
+		if (got == nil) != (want == nil) || got != nil && (got.New != want.New || !want.New && !got.Since.Equal(want.Since)) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	}
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	want(&Pause{New: true})
+	check(s.Put(&Task{ID: "A", State: Cancelled})) // `smc cancel` before the first run
+	reopen()
+	want(&Pause{New: true})
+	check(s.Resume(t0))
+	want(nil)
+	reopen()
+	want(nil)
+
+	check(s.HoldPaused("A", t0)) // running: nothing to hold
+	if ws, _ := s.Waits("A"); len(ws) != 0 {
+		t.Fatalf("held while running: %+v", ws)
+	}
+
+	check(s.Pause(t0.Add(time.Minute)))
+	check(s.Pause(t0.Add(time.Hour)))
+	want(&Pause{Since: t0.Add(time.Minute)})
+	reopen()
+	want(&Pause{Since: t0.Add(time.Minute)})
+
+	other, err := s.StartWait("A", "for a free slot", t0)
+	check(err)
+	signals := 0
+	s.OnChange = func() { signals++ }
+	check(s.HoldPaused("A", t0.Add(2*time.Minute)))
+	check(s.HoldPaused("A", t0.Add(3*time.Minute)))
+	check(s.HoldPaused("B", t0.Add(3*time.Minute)))
+	if signals != 2 {
+		t.Fatalf("%d signals for two new waits", signals)
+	}
+	check(s.Resume(t0.Add(5 * time.Minute)))
+	want(nil)
+	ws, err := s.Waits("A")
+	check(err)
+	if len(ws) != 2 || !ws[0].End.IsZero() || ws[1] != (Wait{PausedByYou, t0.Add(2 * time.Minute), t0.Add(5 * time.Minute)}) {
+		t.Fatalf("waits: %+v (the first has id %d)", ws, other)
+	}
+	check(s.Resume(t0.Add(time.Hour))) // again: the end stays
+	if ws, _ := s.Waits("A"); !ws[1].End.Equal(t0.Add(5 * time.Minute)) {
+		t.Fatalf("waits: %+v", ws)
+	}
+}
+
+// A project from before the pause existed keeps running if it has a history.
+func TestUpgradeDoesNotPause(t *testing.T) {
+	for _, history := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "state.db")
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if history {
+			s.Put(&Task{ID: "A", State: Coding})
+		}
+		if _, err := s.db.Exec(`DROP TABLE pause; PRAGMA user_version = 2`); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if s, err = Open(path); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.Paused()
+		s.Close()
+		if err != nil || (p == nil) != history || p != nil && !p.New {
+			t.Fatalf("history %v: pause %+v %v", history, p, err)
+		}
+	}
+}
+
 func userVersion(t *testing.T, s *Store) int {
 	t.Helper()
 	var v int

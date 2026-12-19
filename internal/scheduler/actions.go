@@ -104,6 +104,24 @@ func (p *Project) Cancel(id string) error {
 	return nil
 }
 
+// Pause stops the project from starting anything new. What runs now finishes.
+func (p *Project) Pause() error {
+	if err := p.Store.Pause(p.now()); err != nil {
+		return err
+	}
+	p.Wake()
+	return nil
+}
+
+// Resume ends a pause, or starts a new project.
+func (p *Project) Resume() error {
+	if err := p.Store.Resume(p.now()); err != nil {
+		return err
+	}
+	p.Wake()
+	return nil
+}
+
 func (p *Project) waitStopped(id string) {
 	for {
 		p.mu.Lock()

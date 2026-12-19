@@ -47,6 +47,7 @@ type Project struct {
 	now      func() time.Time
 	onChange func(project string) // nil = nobody listens
 	seen     map[string]string    // task id → its state at the last Tick; only Tick uses it
+	seenHold *state.Pause         // the pause at the last Tick, empty if none; only Tick uses it
 	log      *ring
 	wake     chan struct{}
 	wg       sync.WaitGroup
@@ -76,6 +77,7 @@ type TaskView struct {
 	HeldBy []string          // blockers that keep it from its next step now
 	Wait   *pipeline.Waiting // what its running step waits for; nil = nothing
 	Blocks int               // unfinished tasks that wait for it, if it needs me
+	Paused bool              // it could go on now, but the project is paused
 }
 
 // JiraView is a task's Jira issue as the UI sees it.
@@ -92,7 +94,8 @@ type Snapshot struct {
 	Tasks   []TaskView
 	LoadErr string
 	Log     []string
-	Running int
+	Running int          // while paused: what is still finishing
+	Pause   *state.Pause // nil = not paused
 }
 
 // Shared is what every project's engine shares.
@@ -219,6 +222,7 @@ func (p *Project) Tick(ctx context.Context) {
 	tasks, loadOK := p.tasks, p.loadErr == nil
 	p.mu.Unlock()
 	p.refreshJira(ctx, tasks, loadOK)
+	pause, pauseErr := p.lookAtPause()
 
 	for _, t := range tasks {
 		if ctx.Err() != nil {
@@ -269,8 +273,35 @@ func (p *Project) Tick(ctx context.Context) {
 		if !p.runnable(t, s, jc) {
 			continue
 		}
-		p.start(ctx, t)
+		switch {
+		case pauseErr != nil: // it may be paused
+		case pause == nil:
+			p.start(ctx, t)
+		case s.State != state.New: // a task that hasn't started has no timeline
+			if err := p.Store.HoldPaused(t.ID, p.now()); err != nil {
+				p.log.add("error: " + err.Error())
+			}
+		}
 	}
+}
+
+// lookAtPause reads the pause for Tick, and signals a change: it may come from
+// `smc pause` in a terminal.
+func (p *Project) lookAtPause() (*state.Pause, error) {
+	pause, err := p.Store.Paused()
+	if err != nil {
+		p.log.add("error: " + err.Error())
+		return nil, err
+	}
+	var cur state.Pause
+	if pause != nil {
+		cur = *pause
+	}
+	if p.seenHold != nil && *p.seenHold != cur {
+		p.changed()
+	}
+	p.seenHold = &cur
+	return pause, nil
 }
 
 // refreshJira moves the issues that have a move due and looks again at those
@@ -423,26 +454,29 @@ func (p *Project) runnable(t *task.Task, s *state.Task, jc *state.JiraCheck) boo
 	if pipeline.JiraWaiting(t, s, jc) && p.now().Sub(jc.At) < pipeline.JiraRetry {
 		return false
 	}
-	gate := func(mode string) bool {
-		if mode == "auto" {
+	switch s.State {
+	case state.Done, state.Cancelled, state.NeedsMe:
+		return false
+	case state.PlanApproval, state.CodeApproval:
+		if p.autoGate(s.State) {
 			return true
 		}
 		ok, _ := p.Store.HasDecision(t.ID, s.State)
 		return ok
-	}
-	switch s.State {
-	case state.Done, state.Cancelled, state.NeedsMe:
-		return false
-	case state.PlanApproval:
-		return gate(p.Cfg.Approvals.Plan)
-	case state.CodeApproval:
-		return gate(p.Cfg.Approvals.Code)
 	case state.New:
 		return p.blockersPass(t, (*state.Task).PlanIsApproved)
 	case state.PlanApproved:
 		return p.blockersPass(t, func(b *state.Task) bool { return b.State == state.Done })
 	}
 	return true // mid-pipeline: continue (also after a restart)
+}
+
+// autoGate reports whether the gate passes without me.
+func (p *Project) autoGate(gate string) bool {
+	if gate == state.CodeApproval {
+		return p.Cfg.Approvals.Code == "auto"
+	}
+	return p.Cfg.Approvals.Plan == "auto"
 }
 
 func (p *Project) blockersPass(t *task.Task, ok func(*state.Task) bool) bool {
@@ -466,7 +500,7 @@ func (p *Project) start(ctx context.Context, t *task.Task) {
 	go func() {
 		defer p.wg.Done()
 		_, err := p.Engine.Advance(ctx, t)
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, pipeline.ErrPaused) {
 			p.log.add(fmt.Sprintf("%s: error: %v", t.ID, err))
 		}
 		cancel()
@@ -592,6 +626,7 @@ func (p *Project) Snapshot() Snapshot {
 	if loadErr != nil {
 		snap.LoadErr = loadErr.Error()
 	}
+	snap.Pause, _ = p.Store.Paused() // Tick reports the error
 	depth := depths(tasks)
 	states := map[string]*state.Task{}
 	for _, t := range tasks {
@@ -607,11 +642,7 @@ func (p *Project) Snapshot() Snapshot {
 		switch s.State {
 		case state.PlanApproval, state.CodeApproval:
 			v.Decision, _ = p.Store.HasDecision(t.ID, s.State)
-			mode := p.Cfg.Approvals.Plan
-			if s.State == state.CodeApproval {
-				mode = p.Cfg.Approvals.Code
-			}
-			v.NeedsMe = !v.Decision && mode != "auto"
+			v.NeedsMe = !v.Decision && !p.autoGate(s.State)
 		case state.NeedsMe:
 			v.NeedsMe = true
 		}
@@ -645,12 +676,27 @@ func (p *Project) Snapshot() Snapshot {
 		if v.Problem == "" && v.State.State != state.NeedsMe {
 			v.HeldBy = heldBy(v.Task, states)
 			v.Wait = p.Engine.Waiting(v.Task.ID)
+			v.Paused = snap.Pause != nil && !v.Running && p.couldGoOn(v)
 		}
 		if v.NeedsMe {
 			v.Blocks = blocks(v.Task.ID, tasks, states)
 		}
 	}
 	return snap
+}
+
+// couldGoOn reports whether a started task has something to do now, if not for
+// the pause.
+func (p *Project) couldGoOn(v *TaskView) bool {
+	switch st := v.State.State; st {
+	case state.Planning, state.PlanReview, state.Coding, state.Checks, state.CodeReview, state.Merging:
+		return true
+	case state.PlanApproval, state.CodeApproval:
+		return v.Decision || p.autoGate(st)
+	case state.PlanApproved:
+		return len(v.HeldBy) == 0
+	}
+	return false
 }
 
 // viewJira fills in the Jira part of a linked task's view and returns notes

@@ -16,7 +16,7 @@
     </li>
     {{end}}
   </ul>
-  {{else}}<p class="muted">Nothing. Everything that can run is running.</p>{{end}}
+  {{else}}<p class="muted">Nothing.{{if not .Paused}} Everything that can run is running.{{end}}</p>{{end}}
 </section>
 
 <section id="usage" data-live>
@@ -46,7 +46,7 @@
     <tbody>
     {{range .Projects}}
     <tr>
-      <td><a href="/p/{{.Name}}"><b>{{.Name}}</b></a><div class="muted small">{{.Dir}}</div>{{with .LoadErr}}<div class="why">{{.}}</div>{{end}}</td>
+      <td><a href="/p/{{.Name}}"><b>{{.Name}}</b></a>{{with .Pause}} <span class="badge idle">{{if .New}}not started{{else}}paused{{end}}</span>{{end}}<div class="muted small">{{.Dir}}</div>{{with .LoadErr}}<div class="why">{{.}}</div>{{end}}</td>
       <td>{{.Total}}</td><td>{{.Done}}</td><td>{{.Running}}</td>
       <td>{{if .NeedsMe}}<span class="badge you">{{.NeedsMe}}</span>{{else}}0{{end}}</td>
       <td><a class="small" href="/p/{{.Name}}/report">report</a></td>

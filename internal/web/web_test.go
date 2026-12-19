@@ -71,6 +71,12 @@ func setupWith(t *testing.T, cl pipeline.Claude) (*Server, http.Handler, *schedu
 
 func setupSleep(t *testing.T, cl pipeline.Claude, sleep func(context.Context, time.Duration) error) (*Server, http.Handler, *scheduler.Hub) {
 	t.Helper()
+	return setupProject(t, cl, sleep, true)
+}
+
+// setupProject leaves the project waiting for Start unless started is set.
+func setupProject(t *testing.T, cl pipeline.Claude, sleep func(context.Context, time.Duration) error, started bool) (*Server, http.Handler, *scheduler.Hub) {
+	t.Helper()
 	root := t.TempDir()
 	proj := filepath.Join(root, "shop")
 	repo := filepath.Join(proj, "app")
@@ -95,6 +101,17 @@ func setupSleep(t *testing.T, cl pipeline.Claude, sleep func(context.Context, ti
 	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {host: github}\n"), 0o644)
 	os.WriteFile(filepath.Join(smc, "tasks", "A.md"), []byte("---\nid: A\ntitle: First <b>\nrepo: app\n---\nDo A\n"), 0o644)
 	os.WriteFile(filepath.Join(smc, "tasks", "B.md"), []byte("---\nid: B\ntitle: '"+evilTitle+"'\nrepo: app\ndepends_on: [A]\n---\nDo B\n"), 0o644)
+
+	if started {
+		st, err := state.Open(filepath.Join(smc, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Resume(time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+	}
 
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
