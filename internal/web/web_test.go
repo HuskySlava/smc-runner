@@ -283,6 +283,27 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.Done)
 }
 
+// The task id in a log or plan address must not lead out of the task's folder.
+func TestFilesOnlyOfKnownTasks(t *testing.T) {
+	_, h, hub := setup(t)
+	dir := hub.Project("shop").Dir()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "outside.txt"), []byte("OUTSIDE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"/p/shop/t/%2e%2e/log/project.yaml",
+		"/p/shop/t/%2e%2e%2f%2e%2e%2f%2e%2e/log/outside.txt",
+		"/p/shop/t/%2e%2e%2f%2e%2e%2f%2e%2e/plan/outside.txt",
+		"/p/shop/t/nope/log/x.log",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7777"+path, nil))
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "OUTSIDE") {
+			t.Errorf("%s: got %d, want 404:\n%s", path, rec.Code, rec.Body)
+		}
+	}
+}
+
 func TestLogThinking(t *testing.T) {
 	_, h, hub := setup(t)
 	logDir := pipeline.LogDir(hub.Project("shop").Dir(), "A")

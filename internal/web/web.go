@@ -422,13 +422,20 @@ func safeFile(dir, name string) (string, bool) {
 	return path, true
 }
 
+// knownTask reports whether id is a task of the project and a plain name. The
+// id becomes a folder name, so anything else could reach other folders.
+func knownTask(p *scheduler.Project, id string) bool {
+	return p.Task(id) != nil && id == filepath.Base(id) && id != "." && id != ".."
+}
+
 func (s *Server) planFile(w http.ResponseWriter, r *http.Request) {
 	p := s.projectOr404(w, r)
 	if p == nil {
 		return
 	}
-	path, ok := safeFile(filepath.Dir(pipeline.PlanPath(p.Dir(), r.PathValue("id"))), r.PathValue("file"))
-	if !ok {
+	id := r.PathValue("id")
+	path, ok := safeFile(filepath.Dir(pipeline.PlanPath(p.Dir(), id)), r.PathValue("file"))
+	if !ok || !knownTask(p, id) {
 		http.NotFound(w, r)
 		return
 	}
@@ -458,7 +465,7 @@ func (s *Server) logFile(w http.ResponseWriter, r *http.Request) {
 	}
 	id, name := r.PathValue("id"), r.PathValue("file")
 	path, ok := safeFile(pipeline.LogDir(p.Dir(), id), name)
-	if !ok {
+	if !ok || !knownTask(p, id) {
 		http.NotFound(w, r)
 		return
 	}
