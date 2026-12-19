@@ -29,6 +29,8 @@
   {{with index .Versions 0}}<p class="small">v{{.N}} · {{.Lines}} lines · <span class="muted">{{trunc 300 .Why}}</span></p>{{end}}
   <form method="post" data-track>
     <input type="hidden" name="token" value="{{$.Token}}">
+    <input type="hidden" name="gate" value="plan">
+    <input type="hidden" name="version" value="{{$v.State.PlanVersion}}">
     {{if gt (len .Versions) 1}}
     <div class="row small">
       <label for="from">Start from</label>
@@ -53,6 +55,7 @@
   <p>Review it here: <a href="{{$v.State.PRURL}}" target="_blank" rel="noopener">{{$v.State.PRURL}} ↗</a>. To ask for changes, leave normal comments on the PR, then decline here. The AI reads them.</p>
   <form method="post" data-track>
     <input type="hidden" name="token" value="{{$.Token}}">
+    <input type="hidden" name="gate" value="code">
     <label>Message <span class="muted small">(optional, added to your PR comments)</span></label>
     <textarea name="message" rows="3"></textarea>
     <div class="row">

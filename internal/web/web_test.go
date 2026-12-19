@@ -304,6 +304,40 @@ func TestFilesOnlyOfKnownTasks(t *testing.T) {
 	}
 }
 
+// A form made for another gate or an older plan must not decide anything.
+func TestDecisionFromOldPage(t *testing.T) {
+	s, h, hub := setup(t)
+	waitState(t, hub, "A", state.PlanApproval)
+	p := hub.Project("shop")
+	_, body := get(t, h, "/p/shop/t/A")
+	wantIn(t, body, `name="gate" value="plan"`, `name="version" value="1"`)
+
+	plan := pipeline.PlanPath(p.Dir(), "A")
+	before, _ := os.ReadFile(plan)
+	for _, form := range []url.Values{
+		{"gate": {"plan"}, "version": {"0"}, "plan": {"an older plan"}},
+		{"gate": {"code"}},
+	} {
+		form.Set("token", s.token)
+		w := post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", form)
+		if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "error=") {
+			t.Fatalf("%v: %d %s", form, w.Code, w.Header().Get("Location"))
+		}
+	}
+	after, _ := os.ReadFile(plan)
+	if ok, _ := p.Store.HasDecision("A", state.PlanApproval); ok || string(after) != string(before) {
+		t.Fatalf("an old page decided or changed the plan: %q", after)
+	}
+
+	w := post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}, "gate": {"plan"}, "version": {"1"}})
+	if !strings.Contains(w.Header().Get("Location"), "flash=approved") {
+		t.Fatalf("approve: %s", w.Header().Get("Location"))
+	}
+	waitState(t, hub, "A", state.CodeApproval)
+	_, body = get(t, h, "/p/shop/t/A")
+	wantIn(t, body, `name="gate" value="code"`)
+}
+
 func TestLogThinking(t *testing.T) {
 	_, h, hub := setup(t)
 	logDir := pipeline.LogDir(hub.Project("shop").Dir(), "A")

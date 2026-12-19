@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -395,10 +396,15 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 	var err error
 	var flash string
 	switch r.PathValue("action") {
-	case "approve":
-		err, flash = p.Decide(id, true, msg, r.FormValue("plan")), "approved"
-	case "decline":
-		err, flash = p.Decide(id, false, msg, r.FormValue("plan")), "declined; the AI will rework it"
+	case "approve", "decline":
+		approve := r.PathValue("action") == "approve"
+		flash = "declined; the AI will rework it"
+		if approve {
+			flash = "approved"
+		}
+		if err = sameGate(p, id, r.FormValue("gate"), r.FormValue("version")); err == nil {
+			err = p.Decide(id, approve, msg, r.FormValue("plan"))
+		}
 	case "retry":
 		err, flash = p.Retry(id, msg), "retrying"
 	case "cancel":
@@ -408,6 +414,27 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	back(w, r, url, flash, err)
+}
+
+// sameGate refuses a decision made on a page that shows another gate or an
+// older plan than the task has now: the page is not reloaded while its tab is
+// hidden or I am typing. gate and version are what the form was made for;
+// empty = not sent.
+func sameGate(p *scheduler.Project, id, gate, version string) error {
+	if gate == "" {
+		return nil
+	}
+	st, err := p.Store.Get(id)
+	if err != nil {
+		return err
+	}
+	switch {
+	case gate != strings.TrimSuffix(st.State, "_approval"):
+		return errors.New("the task moved on since this page was loaded; nothing was changed, look again")
+	case gate == "plan" && version != "" && version != strconv.Itoa(st.PlanVersion):
+		return fmt.Errorf("the plan was rewritten since this page was loaded (it is v%d now); nothing was changed, look again", st.PlanVersion)
+	}
+	return nil
 }
 
 // safeFile returns dir/name if name is a plain file name inside dir.
