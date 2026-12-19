@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"smc-runner/internal/claude"
+	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
-	"smc-runner/internal/github"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/state"
 )
@@ -76,6 +76,7 @@ type fakeHost struct {
 	branches sync.Map // PR number → branch
 }
 
+func (h *fakeHost) Check() error { return nil }
 func (h *fakeHost) CreateDraftPR(_, _, branch, _, _ string) (int, string, bool, error) {
 	n := int(h.n.Add(1))
 	h.branches.Store(n, branch)
@@ -83,7 +84,7 @@ func (h *fakeHost) CreateDraftPR(_, _, branch, _, _ string) (int, string, bool, 
 }
 func (h *fakeHost) Comment(string, int, string) error { return nil }
 func (h *fakeHost) MarkReady(string, int) error       { return nil }
-func (h *fakeHost) HumanComments(string, int, time.Time) ([]github.Comment, error) {
+func (h *fakeHost) HumanComments(string, int, time.Time) ([]codehost.Comment, error) {
 	return nil, nil
 }
 func (h *fakeHost) Mergeable(string, int) (bool, string, error) { return true, "OPEN/MERGEABLE", nil }
@@ -95,40 +96,50 @@ func (h *fakeHost) SquashMerge(dir string, n int, _, _ string) error {
 
 func newProject(t *testing.T, approvals string, tasks map[string]string) (string, *fakeClaude, Shared) {
 	t.Helper()
-	root := t.TempDir()
-	origin := filepath.Join(root, "origin.git")
-	proj := filepath.Join(root, "proj")
-	repo := filepath.Join(proj, "app")
-	run := func(dir string, args ...string) {
-		if _, err := git.Run(dir, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	proj := filepath.Join(t.TempDir(), "proj")
 	t.Setenv("GIT_AUTHOR_NAME", "T")
 	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
 	t.Setenv("GIT_COMMITTER_NAME", "T")
 	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
 	os.MkdirAll(proj, 0o755)
-	run(root, "init", "-q", "--bare", "-b", "main", origin)
+	addRepo(t, proj, "app")
+
+	smc := config.SMCDir(proj)
+	os.MkdirAll(filepath.Join(smc, "tasks"), 0o755)
+	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {host: github}\napprovals: {plan: "+approvals+", code: "+approvals+"}\n"), 0o644)
+	for id, deps := range tasks {
+		writeTask(t, proj, id, deps, "Do "+id)
+	}
+	fc := &fakeClaude{}
+	return proj, fc, Shared{Claude: fc, Hosts: codehost.Hosts{codehost.GitHub: &fakeHost{}}, Sleep: func(context.Context, time.Duration) error { return nil }}
+}
+
+// addRepo clones a repo with one commit into proj, from a bare origin next to it.
+func addRepo(t *testing.T, proj, name string) {
+	t.Helper()
+	origin := filepath.Join(filepath.Dir(proj), name+".git")
+	repo := filepath.Join(proj, name)
+	run := func(dir string, args ...string) {
+		if _, err := git.Run(dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(proj, "init", "-q", "--bare", "-b", "main", origin)
 	run(proj, "clone", "-q", origin, repo)
 	os.WriteFile(filepath.Join(repo, "README"), []byte("x\n"), 0o644)
 	run(repo, "add", ".")
 	run(repo, "commit", "-q", "-m", "init")
 	run(repo, "push", "-q", "origin", "main")
-
-	smc := config.SMCDir(proj)
-	os.MkdirAll(filepath.Join(smc, "tasks"), 0o755)
-	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {}\napprovals: {plan: "+approvals+", code: "+approvals+"}\n"), 0o644)
-	for id, deps := range tasks {
-		writeTask(t, proj, id, deps, "Do "+id)
-	}
-	fc := &fakeClaude{}
-	return proj, fc, Shared{Claude: fc, Host: &fakeHost{}, Sleep: func(context.Context, time.Duration) error { return nil }}
 }
 
 func writeTask(t *testing.T, proj, id, deps, body string) {
 	t.Helper()
-	src := "---\nid: " + id + "\ntitle: T " + id + "\nrepo: app\ndepends_on: [" + deps + "]\n---\n" + body + "\n"
+	writeRepoTask(t, proj, "app", id, deps, body)
+}
+
+func writeRepoTask(t *testing.T, proj, repo, id, deps, body string) {
+	t.Helper()
+	src := "---\nid: " + id + "\ntitle: T " + id + "\nrepo: " + repo + "\ndepends_on: [" + deps + "]\n---\n" + body + "\n"
 	if err := os.WriteFile(filepath.Join(config.SMCDir(proj), "tasks", id+".md"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +222,85 @@ func TestGanttPlanAheadAndOrder(t *testing.T) {
 	}
 }
 
+func TestTimeline(t *testing.T) {
+	// D finishes, B waits for A to merge, U can't start before C's plan is approved.
+	proj, _, sh := newProject(t, "manual", map[string]string{"A": "", "B": "A, D", "C": "", "D": "", "U": "C"})
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	settle(t, p)
+	approve(p, "A", state.PlanApproval)
+	approve(p, "D", state.PlanApproval)
+	settle(t, p)
+	approve(p, "D", state.CodeApproval)
+	approve(p, "B", state.PlanApproval)
+	settle(t, p)
+	if got := states(t, p); got["D"] != state.Done || got["B"] != state.PlanApproved || got["U"] != state.New {
+		t.Fatalf("states: %v", got)
+	}
+
+	tl, err := p.Timeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, ph := range tl.Tasks["D"] {
+		if ph.End.IsZero() {
+			t.Fatalf("D is done but has an open phase: %+v", ph)
+		}
+		if ph.Kind != pipeline.KindYou { // there only if this machine is slow
+			kinds = append(kinds, ph.Kind)
+		}
+	}
+	if got := strings.Join(kinds, " "); got != "plan review code tests review merge" {
+		t.Fatalf("D: %s", got)
+	}
+	b := tl.Tasks["B"]
+	if len(b) == 0 || b[len(b)-1].Kind != pipeline.KindWait || b[len(b)-1].Note != "for A to merge" || !b[len(b)-1].End.IsZero() {
+		t.Fatalf("B should wait for A: %+v", b)
+	}
+	if u, ok := tl.Tasks["U"]; !ok || len(u) != 0 {
+		t.Fatalf("U has not started: %+v %v", u, ok)
+	}
+	if len(tl.Off) != 0 {
+		t.Fatalf("no process was recorded, so no gap is known: %+v", tl.Off)
+	}
+}
+
+func TestTrack(t *testing.T) {
+	proj, _, sh := newProject(t, "manual", nil)
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	stop := p.Track()
+	ps, _ := p.Store.Processes()
+	if len(ps) != 1 {
+		t.Fatalf("processes: %+v", ps)
+	}
+
+	// Our own last-seen time may be old; we are clearly running.
+	p.Store.SeenProcess(ps[0].ID, time.Now().Add(-time.Hour))
+	if tl, err := p.Timeline(); err != nil || len(tl.Off) != 0 {
+		t.Fatalf("off while running: %+v %v", tl.Off, err)
+	}
+
+	stop()
+	ps, _ = p.Store.Processes()
+	if len(ps) != 1 || ps[0].Seen.Before(ps[0].Start) {
+		t.Fatalf("processes after stop: %+v", ps)
+	}
+
+	// Now it's somebody else's old row: smc is off.
+	p.Store.SeenProcess(ps[0].ID, time.Now().Add(-time.Hour))
+	if tl, err := p.Timeline(); err != nil || len(tl.Off) != 1 || !tl.Off[0].End.IsZero() {
+		t.Fatalf("want one open gap: %+v %v", tl.Off, err)
+	}
+}
+
 func TestEditedTaskIsReplanned(t *testing.T) {
 	proj, fc, sh := newProject(t, "manual", map[string]string{"A": "", "B": "A"})
 	p, _ := Open(proj, sh)
@@ -284,6 +374,54 @@ func TestProblems(t *testing.T) {
 	}
 	if len(fc.calls) != 0 {
 		t.Fatalf("nothing should run: %v", fc.calls)
+	}
+}
+
+// newMixedProject has task A in a GitHub repo and task B in a Bitbucket one.
+func newMixedProject(t *testing.T) (string, *fakeClaude, Shared) {
+	t.Helper()
+	proj, fc, sh := newProject(t, "auto", map[string]string{"A": ""})
+	addRepo(t, proj, "web")
+	os.WriteFile(filepath.Join(config.SMCDir(proj), "project.yaml"),
+		[]byte("repos:\n  app: {host: github}\n  web: {host: bitbucket}\napprovals: {plan: auto, code: auto}\n"), 0o644)
+	writeRepoTask(t, proj, "web", "B", "", "Do B")
+	return proj, fc, sh
+}
+
+func TestReposOnDifferentHosts(t *testing.T) {
+	proj, _, sh := newMixedProject(t)
+	gh, bb := &fakeHost{}, &fakeHost{}
+	sh.Hosts = codehost.Hosts{codehost.GitHub: gh, codehost.Bitbucket: bb}
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	settle(t, p)
+	if got := states(t, p); got["A"] != state.Done || got["B"] != state.Done {
+		t.Fatalf("got %v", got)
+	}
+	for want, h := range map[string]*fakeHost{"smc/A": gh, "smc/B": bb} {
+		if b, _ := h.branches.Load(1); h.n.Load() != 1 || b != want {
+			t.Fatalf("host should see only the PR of %s: %d PR(s), first %v", want, h.n.Load(), b)
+		}
+	}
+}
+
+func TestUnsupportedHostLeavesOtherReposAlone(t *testing.T) {
+	proj, fc, sh := newMixedProject(t) // no Bitbucket client
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	settle(t, p)
+	got := states(t, p)
+	if got["A"] != state.Done || !strings.HasPrefix(got["B"], state.NeedsMe) || !strings.Contains(got["B"], "not supported yet") {
+		t.Fatalf("got %v", got)
+	}
+	if fc.count("B/plan") != 0 {
+		t.Fatal("B must not be planned")
 	}
 }
 

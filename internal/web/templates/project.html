@@ -8,40 +8,29 @@
 </div>
 {{with .Snap.LoadErr}}<p class="flash err">Task files: {{.}}</p>{{end}}
 
-<section id="gantt" data-live>
-  {{if .Snap.Tasks}}
-  <div class="gantt" style="--levels: {{len .Levels}}">
-    <div class="g-head g-name">task</div>
-    {{range .Levels}}<div class="g-head">{{if eq . 0}}no blockers{{else}}step {{add . 1}}{{end}}</div>{{end}}
-    {{range .Snap.Tasks}}
-      <div class="g-name"><a href="/p/{{$.Data.Snap.Name}}/t/{{.Task.ID}}"><b>{{.Task.ID}}</b> {{.Task.Title}}</a><div class="muted small">{{.Task.Repo}}{{with .DependsOn}} · after {{join .}}{{end}}</div></div>
-      {{$v := .}}
-      {{range $.Data.Levels}}
-        <div class="g-cell">{{if eq . $v.Depth}}<a class="g-bar {{class $v}}" href="/p/{{$.Data.Snap.Name}}/t/{{$v.Task.ID}}">{{if $v.Running}}<span class="dot"></span>{{end}}{{label $v}}</a>{{end}}</div>
-      {{end}}
-    {{end}}
+<p class="muted" id="gantt-empty"{{if .Gantt.Tasks}} hidden{{end}}>No tasks. Add .md files to <code>{{.Snap.Dir}}/.smc/tasks/</code>; they show up here within seconds.</p>
+<section id="gantt"{{if not .Gantt.Tasks}} hidden{{end}}>
+  <div class="tools">
+    <div class="zoom" role="group" aria-label="Time range">
+      <button type="button" data-z="60">1h</button><button type="button" data-z="360">6h</button><button type="button" data-z="1440">24h</button><button type="button" data-z="0">All</button>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--p-plan)"></i>Planning</span>
+      <span><i style="background:var(--p-code)"></i>Coding</span>
+      <span><i style="background:var(--p-tests)"></i>Tests</span>
+      <span><i style="background:var(--p-review)"></i>AI review</span>
+      <span><i style="background:var(--p-merge)"></i>Merging</span>
+      <span><i class="wait" style="background:var(--wait)"></i>Waiting</span>
+      <span><i style="background:var(--p-you)"></i>Needs you</span>
+      <span><i style="background:var(--p-bad)"></i>Stuck</span>
+    </div>
   </div>
-  {{else}}
-  <p class="muted">No tasks. Add .md files to <code>{{.Snap.Dir}}/.smc/tasks/</code>; they show up here within seconds.</p>
-  {{end}}
+  <div class="g-scroll"><div class="g" id="g"></div></div>
+  <p class="muted small">Hover over a bar for its times. Click a task to open its page.</p>
+  <div id="tip" role="tooltip"></div>
 </section>
-
-<section id="tasks" data-live>
-  <table>
-    <thead><tr><th>Task</th><th>Repo</th><th>State</th><th>PR</th><th>Note</th></tr></thead>
-    <tbody>
-    {{range .Snap.Tasks}}
-    <tr>
-      <td><a href="/p/{{$.Data.Snap.Name}}/t/{{.Task.ID}}"><b>{{.Task.ID}}</b> {{.Task.Title}}</a></td>
-      <td>{{.Task.Repo}}</td>
-      <td>{{template "badge" .}}</td>
-      <td>{{if .State.PRURL}}<a href="{{.State.PRURL}}" target="_blank" rel="noopener">#{{.State.PRNumber}} ↗</a>{{end}}</td>
-      <td class="small">{{.Problem}}{{.State.Reason}}{{if and .Note (not .Problem)}} {{.Note}}{{end}}</td>
-    </tr>
-    {{end}}
-    </tbody>
-  </table>
-</section>
+<script type="application/json" id="gantt-data" data-live>{{.Gantt}}</script>
+<script src="/static/gantt.js" defer></script>
 
 <section id="activity" data-live>
   <h2>Activity</h2>

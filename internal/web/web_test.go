@@ -2,19 +2,23 @@ package web
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"smc-runner/internal/claude"
+	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
-	"smc-runner/internal/github"
+	"smc-runner/internal/jira"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -37,16 +41,19 @@ func (stubClaude) Run(_ context.Context, st claude.Step) (*claude.Result, error)
 
 type stubHost struct{}
 
+func (stubHost) Check() error { return nil }
 func (stubHost) CreateDraftPR(string, string, string, string, string) (int, string, bool, error) {
 	return 1, "https://github.com/x/y/pull/1", true, nil
 }
 func (stubHost) Comment(string, int, string) error { return nil }
 func (stubHost) MarkReady(string, int) error       { return nil }
-func (stubHost) HumanComments(string, int, time.Time) ([]github.Comment, error) {
+func (stubHost) HumanComments(string, int, time.Time) ([]codehost.Comment, error) {
 	return nil, nil
 }
 func (stubHost) Mergeable(string, int) (bool, string, error)   { return true, "", nil }
 func (stubHost) SquashMerge(string, int, string, string) error { return nil }
+
+const evilTitle = `</script><img src=x onerror=alert(1)>`
 
 func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 	t.Helper()
@@ -71,13 +78,13 @@ func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 	git.Run(repo, "push", "-q", "origin", "main")
 	smc := config.SMCDir(proj)
 	os.MkdirAll(filepath.Join(smc, "tasks"), 0o755)
-	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {}\n"), 0o644)
+	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {host: github}\n"), 0o644)
 	os.WriteFile(filepath.Join(smc, "tasks", "A.md"), []byte("---\nid: A\ntitle: First <b>\nrepo: app\n---\nDo A\n"), 0o644)
-	os.WriteFile(filepath.Join(smc, "tasks", "B.md"), []byte("---\nid: B\ntitle: Second\nrepo: app\ndepends_on: [A]\n---\nDo B\n"), 0o644)
+	os.WriteFile(filepath.Join(smc, "tasks", "B.md"), []byte("---\nid: B\ntitle: '"+evilTitle+"'\nrepo: app\ndepends_on: [A]\n---\nDo B\n"), 0o644)
 
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
-		Claude: stubClaude{}, Host: stubHost{}, Usage: usage,
+		Claude: stubClaude{}, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Jira: &stubJira{}, Usage: usage,
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -97,6 +104,22 @@ func get(t *testing.T, h http.Handler, path string) (int, string) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w.Code, w.Body.String()
+}
+
+// ganttOn decodes the gantt's data on a project page: its tasks by id.
+func ganttOn(t *testing.T, body string) map[string]ganttTask {
+	t.Helper()
+	_, rest, ok := strings.Cut(body, `id="gantt-data" data-live>`)
+	raw, _, _ := strings.Cut(rest, "</script>")
+	var d ganttData
+	if err := json.Unmarshal([]byte(raw), &d); !ok || err != nil {
+		t.Fatalf("gantt data: %v\n%s", err, body)
+	}
+	tasks := map[string]ganttTask{}
+	for _, g := range d.Tasks {
+		tasks[g.ID] = g
+	}
+	return tasks
 }
 
 func post(h http.Handler, host, path string, form url.Values) *httptest.ResponseRecorder {
@@ -133,10 +156,25 @@ func TestPagesAndApproval(t *testing.T) {
 		t.Fatalf("titles must be escaped")
 	}
 	code, body = get(t, h, "/p/shop")
-	if code != 200 || !strings.Contains(body, "waits for blocker plans") || !strings.Contains(body, "after A") {
+	if code != 200 || strings.Contains(body, evilTitle) || strings.Contains(body, "<img") {
 		t.Fatalf("project %d:\n%s", code, body)
 	}
+	g := ganttOn(t, body)
+	if a := g["A"]; a.Icon != "you" || a.Live == nil || a.Live.Text != "plan needs you" || a.URL != "/p/shop/t/A" {
+		t.Fatalf("A: %+v", a)
+	}
+	if b := g["B"]; b.Title != evilTitle || b.Next == nil || b.Next.Text != "after A" {
+		t.Fatalf("B: %+v", b)
+	}
+	for _, want := range []string{`<main class="wide">`, "Activity", `id="gantt-empty" hidden>`, `<section id="gantt">`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q:\n%s", want, body)
+		}
+	}
 	code, body = get(t, h, "/p/shop/t/A")
+	if strings.Contains(body, `class="wide"`) || strings.Contains(body, "gantt.js") {
+		t.Fatalf("only the project page is wide and has the gantt:\n%s", body)
+	}
 	if code != 200 || !strings.Contains(body, "Approve the plan?") || !strings.Contains(body, "The plan") {
 		t.Fatalf("task %d:\n%s", code, body)
 	}
@@ -167,6 +205,17 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.CodeApproval)
 	waitState(t, hub, "B", state.PlanApproval) // planned ahead
 
+	_, body = get(t, h, "/p/shop")
+	if a := ganttOn(t, body)["A"]; a.PR == nil || *a.PR != (ganttPR{1, "https://github.com/x/y/pull/1"}) || len(a.Bars) == 0 {
+		t.Fatalf("A with a PR: %+v", a)
+	}
+
+	// The PR gate doesn't name a host: the repo may be on any.
+	_, body = get(t, h, "/p/shop/t/A")
+	if !strings.Contains(body, "Review it here") || strings.Contains(body, "Review it on GitHub") {
+		t.Fatalf("PR gate wording:\n%s", body)
+	}
+
 	// Logs list and log view (the stub doesn't write logs; the real runner does).
 	logDir := pipeline.LogDir(hub.Project("shop").Dir(), "A")
 	os.WriteFile(filepath.Join(logDir, "99-code.jsonl"), []byte(
@@ -195,6 +244,143 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.Done)
 }
 
+func TestProjectPage(t *testing.T) {
+	s, h, hub := setup(t)
+
+	code, js := get(t, h, "/static/gantt.js")
+	if code != 200 || strings.Contains(js, "innerHTML") {
+		t.Fatalf("gantt.js %d; it must not write HTML", code)
+	}
+	if _, body := get(t, h, "/"); strings.Contains(body, `class="wide"`) {
+		t.Fatalf("home must not be wide:\n%s", body)
+	}
+
+	// Links and notes get onto the page.
+	v := view("J", state.CodeApproval)
+	v.Note = evilTitle
+	v.Jira = &scheduler.JiraView{Key: "CT-1", URL: "https://jira.example/browse/CT-1", Status: "In Progress"}
+	v.State.PRNumber, v.State.PRURL = 7, "https://github.com/x/y/pull/7"
+	var b strings.Builder
+	err := s.tmpl.ExecuteTemplate(&b, "project.html", page{Data: projectData{
+		Gantt: buildGantt("shop", []scheduler.TaskView{v}, scheduler.Timeline{}, false, false, time.Now())}})
+	if err != nil || strings.Contains(b.String(), "<img") {
+		t.Fatalf("%v\n%s", err, b.String())
+	}
+	g := ganttOn(t, b.String())["J"]
+	if g.Note != evilTitle || *g.Jira != (ganttJira{"CT-1", "https://jira.example/browse/CT-1", "In Progress"}) ||
+		*g.PR != (ganttPR{7, "https://github.com/x/y/pull/7"}) {
+		t.Fatalf("J: %+v", g)
+	}
+
+	// A broken task file is reported.
+	os.WriteFile(filepath.Join(config.SMCDir(hub.Project("shop").Dir()), "tasks", "bad.md"), []byte("nope"), 0o644)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, body := get(t, h, "/p/shop")
+		if strings.Contains(body, "Task files: ") && strings.Contains(body, "bad.md") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no load error:\n%s", body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// stubJira knows CT-1, which can't move, and CT-3, which moves once and then
+// can't be reached. For any other key Jira is down.
+type stubJira struct{ moved atomic.Bool }
+
+func (j *stubJira) Issue(_ context.Context, key string) (*jira.Issue, error) {
+	st := jira.Status{Name: "In Progress", Category: "indeterminate"}
+	switch {
+	case key == "CT-3" && !j.moved.Load():
+		st = jira.Status{Name: "To Do", Category: "new"}
+	case key != "CT-1":
+		return nil, fmt.Errorf("%w: %s: HTTP 503", jira.ErrUnavailable, key)
+	}
+	return &jira.Issue{Key: key, Summary: "T", Status: st, URL: "https://jira.example/browse/" + key}, nil
+}
+
+func (j *stubJira) Transitions(context.Context, string) ([]jira.Transition, error) { return nil, nil }
+
+func (j *stubJira) Move(_ context.Context, key, status string) error {
+	if key == "CT-3" {
+		j.moved.Store(true)
+		return nil
+	}
+	return fmt.Errorf("jira %s can't move to %q; it can move to: Blocked, Done", key, status)
+}
+
+func TestJiraMovesOnTaskPage(t *testing.T) {
+	_, h, hub := setup(t)
+	p := hub.Project("shop")
+	want := map[string][]string{
+		"J": {"warning: jira CT-1 can&#39;t move to &#34;In Review&#34;; it can move to: Blocked, Done"},
+		"K": {"CT-3: To Do → In Progress", "Jira move is waiting, trying again by itself: "},
+	}
+	for id, key := range map[string]string{"J": "CT-1", "K": "CT-3"} {
+		os.WriteFile(filepath.Join(config.SMCDir(p.Dir()), "tasks", id+".md"), []byte("---\nid: "+id+"\ntitle: T\nrepo: app\njira: "+key+"\n---\n"), 0o644)
+	}
+	for id := range want {
+		waitState(t, hub, id, state.PlanApproval)
+		if err := p.Decide(id, true, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, texts := range want {
+		waitState(t, hub, id, state.CodeApproval)
+		for _, text := range texts {
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				_, body := get(t, h, "/p/shop/t/"+id)
+				if strings.Contains(body, text) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("missing %q:\n%s", text, body)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}
+}
+
+func TestJiraOnTaskPage(t *testing.T) {
+	_, h, hub := setup(t)
+	tasks := filepath.Join(config.SMCDir(hub.Project("shop").Dir()), "tasks")
+	os.WriteFile(filepath.Join(tasks, "J.md"), []byte("---\nid: J\ntitle: T\nrepo: app\njira: CT-1\n---\n"), 0o644)
+	os.WriteFile(filepath.Join(tasks, "K.md"), []byte("---\nid: K\ntitle: T\nrepo: app\njira: CT-2\n---\n"), 0o644)
+	waitState(t, hub, "J", state.PlanApproval)
+	deadline := time.Now().Add(10 * time.Second)
+	for { // K is planning a moment before the first read fails
+		if c, _ := hub.Project("shop").Store.JiraCheck("K"); c.Err != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("K's issue was never read")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitState(t, hub, "K", state.Planning)
+
+	_, body := get(t, h, "/p/shop/t/J")
+	for _, want := range []string{`<a href="https://jira.example/browse/CT-1" target="_blank" rel="noopener">CT-1 ↗</a>`, "In Progress"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q:\n%s", want, body)
+		}
+	}
+	_, body = get(t, h, "/p/shop/t/K")
+	for _, want := range []string{"waits for Jira", "waiting for Jira, trying again by itself", "CT-2"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "Writing v") {
+		t.Fatalf("nothing is being written:\n%s", body)
+	}
+}
+
 func TestAddProject(t *testing.T) {
 	s, h, hub := setup(t)
 	w := post(h, "localhost:7777", "/projects", url.Values{"token": {s.token}, "dir": {"/nope/missing"}})
@@ -207,6 +393,10 @@ func TestAddProject(t *testing.T) {
 	w = post(h, "localhost:7777", "/projects", url.Values{"token": {s.token}, "dir": {other}})
 	if loc := w.Header().Get("Location"); !strings.HasPrefix(loc, "/p/shop-2") {
 		t.Fatalf("want redirect to the new project, got %s", loc)
+	}
+	_, body := get(t, h, "/p/shop-2")
+	if !strings.Contains(body, `id="gantt-empty">No tasks.`) || !strings.Contains(body, `<section id="gantt" hidden>`) || len(ganttOn(t, body)) != 0 {
+		t.Fatalf("a project without tasks shows the hint:\n%s", body)
 	}
 	g, _ := config.LoadGlobal(hub.GlobalPath)
 	if len(g.Projects) != 1 || g.Projects[0] != other {

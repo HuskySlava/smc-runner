@@ -1,6 +1,7 @@
 package state
 
 import (
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -61,6 +62,124 @@ func TestDecisions(t *testing.T) {
 	}
 }
 
+func TestJiraChecks(t *testing.T) {
+	s := open(t)
+	t0 := time.Unix(1700000000, 5)
+	put := func(at time.Time, title, errText string) {
+		t.Helper()
+		c := &JiraCheck{Key: "CT-1", At: at, Issue: &JiraIssue{Key: "CT-1", Title: title}, Err: errText, Temporary: errText != ""}
+		if err := s.PutJiraCheck("A", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(at time.Time, title, errText string) {
+		t.Helper()
+		c, err := s.JiraCheck("A")
+		if err != nil || !c.At.Equal(at) || c.Key != "CT-1" || c.Issue.Title != title || c.Err != errText || c.Temporary != (errText != "") {
+			t.Fatalf("got %+v %+v %v, want %s %q %q", c, c.Issue, err, at, title, errText)
+		}
+	}
+
+	if err := s.ResetJiraCheck("A", t0); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.JiraCheck("A"); err != nil || c.Key != "" || !c.At.IsZero() {
+		t.Fatalf("want an empty check, got %+v %v", c, err)
+	}
+
+	put(t0, "one", "down")
+	want(t0, "one", "down")
+	put(t0.Add(-time.Second), "older", "")
+	want(t0, "one", "down")
+
+	reset := t0.Add(time.Minute)
+	if err := s.ResetJiraCheck("A", reset); err != nil {
+		t.Fatal(err)
+	}
+	want(time.Time{}, "one", "")
+	put(reset.Add(-time.Nanosecond), "started before the reset", "down")
+	want(time.Time{}, "one", "")
+	put(reset, "two", "")
+	want(reset, "two", "")
+	put(reset.Add(time.Second), "three", "down")
+	want(reset.Add(time.Second), "three", "down")
+}
+
+func TestStages(t *testing.T) {
+	tk := &Task{State: Planning}
+	if tk.Got(StageCoding) || tk.Triggers(StageCoding) {
+		t.Fatal("planning is not a milestone")
+	}
+	tk.Reach(StageCoding)
+	tk.Reach(StageReview)
+	tk.Reach(StageCoding) // never goes back
+	tk.State = Coding     // sent back for fixes
+	if !tk.Got(StageReview) || tk.Got(StageMerged) || !tk.Triggers(StageCoding) || !tk.Triggers(StageReview) || tk.Triggers(StageMerged) {
+		t.Fatalf("got %+v", tk)
+	}
+
+	// From before milestones were saved: the state tells, but triggers nothing.
+	for _, c := range []struct {
+		state, stuckFrom string
+		stage            int
+	}{
+		{New, "", 0}, {PlanApproved, "", 0}, {Coding, "", 1}, {Checks, "", 1}, {CodeReview, "", 1},
+		{CodeApproval, "", 2}, {Merging, "", 2}, {Done, "", 3},
+		{NeedsMe, Planning, 0}, {NeedsMe, Coding, 1}, {NeedsMe, Merging, 2},
+	} {
+		tk := &Task{State: c.state, StuckFrom: c.stuckFrom}
+		for stage := StageCoding; stage <= StageMerged; stage++ {
+			if tk.Got(stage) != (stage <= c.stage) || tk.Triggers(stage) {
+				t.Errorf("%s from %q: wrong at stage %d", c.state, c.stuckFrom, stage)
+			}
+		}
+	}
+	old := &Task{State: Merging}
+	old.Reach(StageMerged)
+	if old.Triggers(StageCoding) || old.Triggers(StageReview) || !old.Triggers(StageMerged) {
+		t.Fatalf("only the merge is new: %+v", old)
+	}
+}
+
+func TestJiraMoves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	both := []string{"A", "B"}
+	check(s.TryJiraMove([]string{"A"}, StageCoding, "Backlog"))
+	check(s.TryJiraMove(both, StageCoding, "To Do"))
+	check(s.TryJiraMove([]string{"A"}, StageReview, "In Progress"))
+	check(s.FinishJiraMove(both, StageCoding, "moved"))
+	check(s.FinishJiraMove(both, StageCoding, "again"))
+	check(s.TryJiraMove(both, StageCoding, "Other"))
+	check(s.FinishJiraMove([]string{"B"}, StageMerged, ""))
+	s.Close()
+
+	s, err = Open(path)
+	check(err)
+	defer s.Close()
+	m, err := s.JiraMoves()
+	check(err)
+	if len(m) != 2 || len(m["A"]) != 2 || len(m["B"]) != 2 ||
+		m["A"][StageCoding] != (JiraMove{From: "To Do", Done: true}) || m["B"][StageCoding] != (JiraMove{From: "To Do", Done: true}) ||
+		m["A"][StageReview] != (JiraMove{From: "In Progress"}) || m["B"][StageMerged] != (JiraMove{Done: true}) {
+		t.Fatalf("got %+v", m)
+	}
+	for _, id := range both {
+		if ev, _ := s.AllEvents(id); len(ev) != 1 || ev[0].Kind != "jira" || ev[0].Detail != "moved" {
+			t.Fatalf("%s: events %+v", id, ev)
+		}
+	}
+}
+
 func TestRunsAndEvents(t *testing.T) {
 	s := open(t)
 	start := time.Now().Truncate(time.Second)
@@ -76,6 +195,101 @@ func TestRunsAndEvents(t *testing.T) {
 	ev, err := s.Events("SA-1", 10)
 	if err != nil || len(ev) != 2 || ev[0].Detail != "plan_approval" || ev[0].At.IsZero() {
 		t.Fatalf("events: %+v %v", ev, err)
+	}
+	s.Event("SA-2", "state", "planning")
+	ev, err = s.AllEvents("SA-1")
+	if err != nil || len(ev) != 2 || ev[0].Detail != "plan_review" || ev[1].Detail != "plan_approval" {
+		t.Fatalf("all events: %+v %v", ev, err)
+	}
+}
+
+func TestWaits(t *testing.T) {
+	s := open(t)
+	start := time.Date(2026, 12, 16, 12, 0, 0, 5000, time.UTC)
+	a, err := s.StartWait("SA-1", "for a free slot", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := s.StartWait("SA-1", "short", start.Add(time.Minute))
+	s.StartWait("SA-2", "other task", start)
+	s.StartWait("SA-1", "Claude usage limit", start.Add(time.Hour))
+	if err := s.EndWait(a, start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropWait(b); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.Waits("SA-1")
+	if err != nil || len(ws) != 2 {
+		t.Fatalf("got %+v %v", ws, err)
+	}
+	if ws[0] != (Wait{"for a free slot", start, start.Add(time.Minute)}) {
+		t.Fatalf("closed wait: %+v", ws[0])
+	}
+	if ws[1] != (Wait{Why: "Claude usage limit", Start: start.Add(time.Hour)}) {
+		t.Fatalf("open wait: %+v", ws[1])
+	}
+}
+
+func TestProcesses(t *testing.T) {
+	s := open(t)
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	a, err := s.StartProcess(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := s.StartProcess(start.Add(time.Hour))
+	if err := s.SeenProcess(a, start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := s.Processes()
+	if err != nil || len(ps) != 2 {
+		t.Fatalf("got %+v %v", ps, err)
+	}
+	if ps[0] != (Process{a, start, start.Add(time.Minute)}) || ps[1] != (Process{b, start.Add(time.Hour), start.Add(time.Hour)}) {
+		t.Fatalf("got %+v", ps)
+	}
+}
+
+// A state.db from before waits and processes were saved keeps working.
+func TestOpenOldStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
+		CREATE TABLE runs (
+			id INTEGER PRIMARY KEY, task_id TEXT, step TEXT, session_id TEXT, subtype TEXT, is_error INTEGER,
+			cost_usd REAL, turns INTEGER, input_tokens INTEGER, output_tokens INTEGER, duration_ms INTEGER,
+			log_path TEXT, started_at TEXT);
+		CREATE TABLE events (id INTEGER PRIMARY KEY, task_id TEXT, at TEXT, kind TEXT, detail TEXT);
+		CREATE TABLE decisions (task_id TEXT, gate TEXT, approve INTEGER, message TEXT, at TEXT,
+			PRIMARY KEY (task_id, gate));
+		INSERT INTO events (task_id, at, kind, detail) VALUES ('SA-1', '2026-12-16T12:00:00.5Z', 'state', 'planning');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ev, err := s.AllEvents("SA-1")
+	if err != nil || len(ev) != 1 || ev[0].Detail != "planning" || ev[0].At.IsZero() {
+		t.Fatalf("old events: %+v %v", ev, err)
+	}
+	if ws, err := s.Waits("SA-1"); err != nil || len(ws) != 0 {
+		t.Fatalf("waits: %+v %v", ws, err)
+	}
+	if _, err := s.StartWait("SA-1", "for a free slot", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartProcess(time.Now()); err != nil {
+		t.Fatal(err)
 	}
 }
 

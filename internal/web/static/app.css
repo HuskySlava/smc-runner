@@ -7,6 +7,9 @@
   --off: #6b7280; --off-bg: #f3f4f6;
   --idle: #374151; --idle-bg: #f3f4f6;
   --accent: #1d4ed8;
+  /* Gantt phases, checked for colour-blind readers. */
+  --p-plan: #4a3aa7; --p-code: #2a78d6; --p-tests: #0b7d68; --p-review: #e87ba4; --p-merge: #14532d;
+  --p-you: #d97706; --p-bad: #b91c1c; --wait: #c3c8cf;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -19,6 +22,8 @@
     --off: #9aa1ab; --off-bg: #23272c;
     --idle: #cbd5e1; --idle-bg: #23272c;
     --accent: #93c5fd;
+    --p-plan: #b9b1fa; --p-code: #3987e5; --p-tests: #6ee0bd; --p-review: #d55181; --p-merge: #15803d;
+    --p-you: #fbbf24; --p-bad: #f87171; --wait: #4b525b;
   }
 }
 * { box-sizing: border-box; }
@@ -27,6 +32,7 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 code, .mono, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
 main { max-width: 1100px; margin: 0 auto; padding: 16px 20px 60px; }
+main.wide { max-width: 1440px; }
 h1 { font-size: 20px; margin: 8px 0; }
 h2 { font-size: 15px; margin: 26px 0 10px; }
 .top { display: flex; align-items: center; gap: 8px; padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 2; }
@@ -64,11 +70,6 @@ tr:last-child td { border-bottom: 0; }
 .bar { height: 8px; background: var(--off-bg); border-radius: 4px; margin: 6px 0; overflow: hidden; }
 .bar div { height: 100%; background: var(--run); }
 .bar div.hot { background: var(--you); }
-.gantt { display: grid; grid-template-columns: minmax(220px, 1.3fr) repeat(var(--levels), minmax(150px, 1fr)); background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
-.gantt > div { padding: 8px 10px; border-bottom: 1px solid var(--line); }
-.g-head { font-size: 12px; color: var(--muted); font-weight: 600; }
-.g-cell { border-left: 1px dashed var(--line); display: flex; align-items: center; }
-.g-bar { display: flex; align-items: center; gap: 6px; width: 100%; padding: 5px 9px; border-radius: 6px; font-size: 12px; text-decoration: none !important; }
 .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
 input[type=text], textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
 textarea.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
@@ -99,3 +100,62 @@ details summary { cursor: pointer; color: var(--muted); }
 select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; }
 .row label { display: inline; margin: 0; }
 details { margin: 6px 0; }
+
+/* The gantt on the project page, drawn by gantt.js. */
+#gantt :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tools { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin: 10px 0; }
+.zoom { display: inline-flex; }
+.zoom button { padding: 4px 11px; border-radius: 0; margin-left: -1px; }
+.zoom button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.zoom button:last-child { border-radius: 0 6px 6px 0; }
+.zoom button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+.legend { display: flex; gap: 4px 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.legend i { width: 14px; height: 10px; border-radius: 3px; }
+.legend i.wait { height: 5px; }
+/* isolate: the sticky task column must stay under the sticky page header. */
+.g-scroll { --left: 330px; overflow-x: auto; scroll-padding-left: var(--left); isolation: isolate; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.g { position: relative; min-width: 940px; }
+.g-row { display: grid; grid-template-columns: var(--left) 1fr; border-top: 1px solid var(--line); min-height: 54px; }
+.g-row.head { border-top: 0; min-height: 30px; font-size: 12px; color: var(--muted); }
+.g-row:not(.head):hover { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.g .name { position: sticky; left: 0; z-index: 4; background: var(--card); border-right: 1px solid var(--line); padding: 7px 10px 7px 34px; min-width: 0; }
+.g .head .name { font-weight: 600; padding-top: 6px; padding-bottom: 6px; }
+.g .name .t { display: block; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.g .name .meta, .g .name .note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.g .name .meta a { white-space: nowrap; }
+.g .name .meta > span + span::before { content: " · "; }
+.g .name .reason { font-size: 12px; color: var(--bad); overflow-wrap: anywhere; }
+.g .ico { position: absolute; left: 10px; top: 9px; width: 16px; height: 16px; }
+.g .cancelled .name > *, .g .cancelled .track > * { opacity: .55; } /* not the cell: bars scroll under it */
+.g .track { position: relative; min-width: 0; }
+.g .seg { position: absolute; top: 50%; height: 20px; margin-top: -10px; min-width: 2px; z-index: 2; border: 0; padding: 0; border-radius: 3px; box-shadow: inset -1px 0 0 var(--card); cursor: default; }
+.g .seg.thin { height: 6px; margin-top: -3px; }
+.g .seg:hover { filter: brightness(1.12); }
+.g .next { position: absolute; top: 50%; height: 22px; margin-top: -11px; border: 1.5px dashed var(--wait); border-radius: 4px; font-size: 11.5px; line-height: 19px; padding: 0 7px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; z-index: 2; }
+.g .live { position: absolute; top: 50%; transform: translateY(-50%); z-index: 3; margin-left: 8px; max-width: calc(24% - 12px); font-size: 12px; white-space: nowrap; display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; }
+.g .live.you, .g .live.bad { font-weight: 600; }
+.g .live.run { background: none; color: var(--fg); padding-left: 0; }
+.g .live.muted { padding-left: 0; }
+.g .live .what { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.g .live .time { flex: none; white-space: pre; }
+.g .dot { flex: none; width: 8px; height: 8px; margin-right: 6px; }
+@media (prefers-reduced-motion: reduce) { .g .dot { animation: none; } }
+.g .earlier { z-index: 2; position: absolute; left: 8px; top: 50%; transform: translateY(-50%); font-size: 12px; color: var(--muted); }
+.g .over { position: absolute; left: var(--left); right: 0; top: 0; bottom: 0; pointer-events: none; }
+.g .tick { position: absolute; top: 30px; bottom: 0; width: 1px; background: var(--line); }
+.g .tick b { position: absolute; top: -24px; transform: translateX(-50%); font-weight: 400; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.g .offband { position: absolute; top: 30px; bottom: 0; background: var(--off-bg); opacity: .75; z-index: 1; }
+.g .offband span { position: absolute; bottom: 4px; left: 0; right: 0; text-align: center; font-size: 11px; color: var(--muted); overflow: hidden; white-space: nowrap; }
+.g .now { position: absolute; top: 24px; bottom: 0; width: 2px; margin-left: -1px; background: var(--fg); z-index: 3; }
+.g .now b { position: absolute; top: -19px; left: 50%; transform: translateX(-50%); font-size: 11px; background: var(--fg); color: var(--bg); padding: 0 6px; border-radius: 4px; line-height: 17px; }
+.g .upnext { position: absolute; top: 6px; right: 10px; font-size: 12px; color: var(--muted); }
+#tip { position: fixed; z-index: 20; pointer-events: none; background: var(--fg); color: var(--bg); font-size: 12px; border-radius: 6px; padding: 6px 10px; max-width: 280px; overflow-wrap: anywhere; display: none; }
+#tip b { display: block; }
+@media (max-width: 700px) {
+  main.wide { padding: 12px 10px 40px; }
+  .g-scroll { --left: 190px; }
+  .g { min-width: 900px; }
+  .g .name { padding-left: 30px; }
+  .g .ico { left: 8px; }
+}

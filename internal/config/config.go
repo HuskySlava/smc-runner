@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"smc-runner/internal/codehost"
 )
 
 // Global is ~/.config/smc-runner/config.yaml (or $XDG_CONFIG_HOME/...).
@@ -20,7 +23,28 @@ type Global struct {
 		MaxParallel  int     `yaml:"max_parallel"`   // default 3
 		UsagePauseAt float64 `yaml:"usage_pause_at"` // 0..1, default 0.6
 	} `yaml:"limits"`
+	Notifications struct {
+		Enabled   bool `yaml:"enabled"`    // default true
+		UsageStep int  `yaml:"usage_step"` // percent, default 5; 0 = no usage notifications
+	} `yaml:"notifications"`
+	// Optional. The token comes only from the env var SMC_JIRA_TOKEN.
+	Jira struct {
+		URL   string `yaml:"url"` // e.g. https://company.atlassian.net
+		Email string `yaml:"email"`
+	} `yaml:"jira"`
+	// Optional. The token comes only from the env var SMC_BITBUCKET_TOKEN.
+	Bitbucket struct {
+		Email string `yaml:"email"` // default: jira.email; read it with BitbucketEmail
+	} `yaml:"bitbucket"`
 	Projects []string `yaml:"projects"`
+}
+
+// BitbucketEmail is the Atlassian account that owns the Bitbucket token.
+func (g *Global) BitbucketEmail() string {
+	if e := strings.TrimSpace(g.Bitbucket.Email); e != "" {
+		return e
+	}
+	return strings.TrimSpace(g.Jira.Email)
 }
 
 // Step configures one AI step.
@@ -35,6 +59,7 @@ type Step struct {
 // Repo is one repo folder inside the project.
 type Repo struct {
 	Checks []string `yaml:"checks"` // shell commands run in the worktree after coding
+	Host   string   `yaml:"host"`   // "github" or "bitbucket"; default: told from origin
 }
 
 // Project is <project>/.smc/project.yaml.
@@ -53,7 +78,16 @@ type Project struct {
 		CodeFix    int `yaml:"code_fix"`    // default 3
 	} `yaml:"retries"`
 	MaxParallel int `yaml:"max_parallel"` // 0 = only the global limit
+	// Where a task's linked Jira issue goes as the task moves; Off = don't move.
+	Jira struct {
+		StartStatus  string `yaml:"start_status"`  // coding starts; default "In Progress"
+		ReviewStatus string `yaml:"review_status"` // the PR is ready for me; default "In Review"
+		MergedStatus string `yaml:"merged_status"` // after the merge; default Off
+	} `yaml:"jira"`
 }
+
+// Off as a Jira status means: don't move the issue.
+const Off = "off"
 
 // Step names.
 const (
@@ -87,8 +121,13 @@ func GlobalPath() string {
 // LoadGlobal reads the global config; a missing file gives defaults.
 func LoadGlobal(path string) (*Global, error) {
 	g := &Global{}
+	// Set before reading, so an explicit false or 0 is kept.
+	g.Notifications.Enabled, g.Notifications.UsageStep = true, 5
 	if err := readYAML(path, g); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	if g.Notifications.UsageStep < 0 {
+		return nil, fmt.Errorf("%s: notifications.usage_step must be 0 or more, got %d", path, g.Notifications.UsageStep)
 	}
 	if g.Claude.Bin == "" {
 		g.Claude.Bin = "claude"
@@ -134,6 +173,9 @@ func LoadProject(dir string) (*Project, error) {
 	if p.Retries.CodeFix <= 0 {
 		p.Retries.CodeFix = 3
 	}
+	p.Jira.StartStatus = jiraStatus(p.Jira.StartStatus, "In Progress")
+	p.Jira.ReviewStatus = jiraStatus(p.Jira.ReviewStatus, "In Review")
+	p.Jira.MergedStatus = jiraStatus(p.Jira.MergedStatus, Off)
 	if p.Steps == nil {
 		p.Steps = map[string]Step{}
 	}
@@ -160,7 +202,23 @@ func LoadProject(dir string) (*Project, error) {
 			return nil, fmt.Errorf("project.yaml: approvals must be manual or auto, got %q", v)
 		}
 	}
+	for name, r := range p.Repos {
+		if r.Host != "" && r.Host != codehost.GitHub && r.Host != codehost.Bitbucket {
+			return nil, fmt.Errorf("project.yaml: repo %s: host must be github or bitbucket, got %q", name, r.Host)
+		}
+	}
 	return p, nil
+}
+
+func jiraStatus(v, def string) string {
+	v = strings.TrimSpace(v)
+	switch {
+	case v == "":
+		return def
+	case strings.EqualFold(v, Off):
+		return Off
+	}
+	return v
 }
 
 func readYAML(path string, v any) error {

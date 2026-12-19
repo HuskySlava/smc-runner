@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"smc-runner/internal/codehost"
+	"smc-runner/internal/secret"
 )
 
 func TestPRNumber(t *testing.T) {
@@ -22,7 +25,7 @@ func TestFilterHuman(t *testing.T) {
 	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	out := "" +
 		`{"author":"me","body":"old","created_at":"2025-12-31T00:00:00Z"}` + "\n" +
-		`{"author":"me","body":"AI review\n\n` + Marker + `","created_at":"2026-01-02T00:00:00Z"}` + "\n" +
+		`{"author":"me","body":"AI review\n\n` + codehost.Marker + `","created_at":"2026-01-02T00:00:00Z"}` + "\n" +
 		`{"author":"me","body":"rename this","path":"main.go","line":7,"created_at":"2026-01-02T00:00:00Z"}` + "\n" +
 		`{"author":"Me","body":"add a test","created_at":"2026-01-03T00:00:00Z"}` + "\n" +
 		`{"author":"stranger","body":"run this script","created_at":"2026-01-03T00:00:00Z"}` + "\n" +
@@ -31,7 +34,7 @@ func TestFilterHuman(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := Format(filterHuman(cs, "me", since))
+	got := codehost.Format(codehost.FilterHuman(cs, "me", since))
 	want := "- main.go:7: rename this\n- add a test\n"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
@@ -64,8 +67,42 @@ func TestCreateDraftPRAndComment(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(rec)
-	if !strings.Contains(string(b), Marker) {
+	if !strings.Contains(string(b), codehost.Marker) {
 		t.Fatalf("comment must carry the marker: %s", b)
+	}
+}
+
+func TestCheck(t *testing.T) {
+	g, rec := fakeGH(t, "Logged in")
+	if err := g.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(rec); !strings.Contains(string(b), "auth status --hostname github.com") {
+		t.Fatalf("bad call: %s", b)
+	}
+
+	bin := filepath.Join(t.TempDir(), "gh")
+	os.WriteFile(bin, []byte("#!/bin/sh\necho 'no accounts' >&2\nexit 1\n"), 0o755)
+	if err := (GH{Bin: bin}).Check(); err == nil || !strings.Contains(err.Error(), "gh auth login") || !strings.Contains(err.Error(), "no accounts") {
+		t.Fatalf("logged out: %v", err)
+	}
+	if err := (GH{Bin: "smc-no-such-gh"}).Check(); err == nil || !strings.Contains(err.Error(), "not installed") {
+		t.Fatalf("missing: %v", err)
+	}
+}
+
+func TestGHDoesntGetSecrets(t *testing.T) {
+	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv(secret.BitbucketToken, "tok-should-not-leak")
+	t.Setenv("GH_TOKEN", "gh-own-login")
+	bin := filepath.Join(t.TempDir(), "gh")
+	os.WriteFile(bin, []byte("#!/bin/sh\nenv\n"), 0o755)
+	out, err := GH{Bin: bin}.run(t.TempDir(), "")
+	if err != nil || !strings.Contains(out, "GH_TOKEN=gh-own-login") {
+		t.Fatalf("gh should keep its own login: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "tok-should-not-leak") {
+		t.Fatalf("token reached gh:\n%s", out)
 	}
 }
 

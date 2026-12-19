@@ -47,10 +47,101 @@ func TestLoadProjectErrors(t *testing.T) {
 	}
 }
 
+func TestRepoHost(t *testing.T) {
+	p, err := LoadProject(writeProject(t, "repos:\n  a: {host: github}\n  b: {host: bitbucket}\n  c: {}\n"))
+	if err != nil || p.Repos["a"].Host != "github" || p.Repos["b"].Host != "bitbucket" || p.Repos["c"].Host != "" {
+		t.Fatalf("got %+v %v", p, err)
+	}
+	_, err = LoadProject(writeProject(t, "repos:\n  app: {host: gitlab}\n"))
+	if err == nil || !strings.Contains(err.Error(), "repo app") || !strings.Contains(err.Error(), "gitlab") {
+		t.Fatalf("want an error naming the repo and the value, got %v", err)
+	}
+}
+
+func TestJiraStatuses(t *testing.T) {
+	for _, c := range []struct{ yaml, start, review, merged string }{
+		{"", "In Progress", "In Review", "off"},
+		{"jira: {start_status: ' Doing ', review_status: QA, merged_status: Done}\n", "Doing", "QA", "Done"},
+		{"jira: {start_status: off, review_status: \"off\", merged_status: OFF}\n", "off", "off", "off"},
+		{"jira: {review_status: ' '}\n", "In Progress", "In Review", "off"},
+	} {
+		p, err := LoadProject(writeProject(t, "repos: {}\n"+c.yaml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j := p.Jira; j.StartStatus != c.start || j.ReviewStatus != c.review || j.MergedStatus != c.merged {
+			t.Errorf("%q: got %+v", c.yaml, j)
+		}
+	}
+}
+
 func TestLoadGlobalMissing(t *testing.T) {
 	g, err := LoadGlobal(filepath.Join(t.TempDir(), "nope.yaml"))
 	if err != nil || g.Claude.Bin != "claude" || g.Limits.UsagePauseAt != 0.6 || g.Limits.MaxParallel != 3 {
 		t.Fatalf("got %+v %v", g, err)
+	}
+}
+
+func TestLoadGlobalNotifications(t *testing.T) {
+	dir := t.TempDir()
+	if g, err := LoadGlobal(filepath.Join(dir, "nope.yaml")); err != nil || !g.Notifications.Enabled || g.Notifications.UsageStep != 5 {
+		t.Fatalf("missing file: %+v %v", g, err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+	for _, c := range []struct {
+		yaml    string
+		enabled bool
+		step    int
+	}{
+		{"projects: []\n", true, 5},
+		{"notifications:\n", true, 5},
+		{"notifications:\n  enabled:\n  usage_step:\n", true, 5},
+		{"notifications:\n  enabled: false\n", false, 5},
+		{"notifications:\n  usage_step: 0\n", true, 0},
+		{"notifications:\n  enabled: true\n  usage_step: 10\n", true, 10},
+	} {
+		os.WriteFile(path, []byte(c.yaml), 0o644)
+		g, err := LoadGlobal(path)
+		if err != nil || g.Notifications.Enabled != c.enabled || g.Notifications.UsageStep != c.step {
+			t.Errorf("%q: %+v %v", c.yaml, g, err)
+		}
+	}
+	os.WriteFile(path, []byte("notifications:\n  usage_step: -1\n"), 0o644)
+	if _, err := LoadGlobal(path); err == nil {
+		t.Error("want an error for a negative step")
+	}
+}
+
+func TestLoadGlobalJira(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	os.WriteFile(path, []byte("jira:\n  url: https://company.atlassian.net\n  email: me@company.com\n"), 0o644)
+	g, err := LoadGlobal(path)
+	if err != nil || g.Jira.URL != "https://company.atlassian.net" || g.Jira.Email != "me@company.com" {
+		t.Fatalf("got %+v %v", g, err)
+	}
+	os.WriteFile(path, []byte("projects: [/a]\n"), 0o644)
+	g, err = LoadGlobal(path)
+	if err != nil || g.Jira.URL != "" || g.Jira.Email != "" || g.Claude.Bin != "claude" || g.Limits.MaxParallel != 3 {
+		t.Fatalf("without jira: got %+v %v", g, err)
+	}
+}
+
+func TestBitbucketEmail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, c := range []struct{ yaml, want string }{
+		{"jira: {email: jira@x.com}\nbitbucket: {email: ' bb@x.com '}\n", "bb@x.com"},
+		{"jira: {email: jira@x.com}\nbitbucket: {email: ' '}\n", "jira@x.com"},
+		{"jira: {email: jira@x.com}\n", "jira@x.com"},
+		{"projects: [/a]\n", ""},
+	} {
+		os.WriteFile(path, []byte(c.yaml), 0o644)
+		g, err := LoadGlobal(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := g.BitbucketEmail(); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.yaml, got, c.want)
+		}
 	}
 }
 

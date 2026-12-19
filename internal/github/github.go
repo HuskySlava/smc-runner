@@ -5,41 +5,18 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
+
+	"smc-runner/internal/codehost"
+	"smc-runner/internal/secret"
 )
 
-// Marker tags comments the tool posts, so they are never read back as my
-// feedback (the tool posts as me, so the author can't tell them apart).
-const Marker = "<!-- smc-runner -->"
-
-// Comment is a PR comment from me.
-type Comment struct {
-	Author    string    `json:"author"`
-	Body      string    `json:"body"`
-	Path      string    `json:"path"` // set for inline review comments
-	Line      int       `json:"line"`
-	CreatedAt time.Time `json:"created_at"`
-	URL       string    `json:"html_url"`
-}
-
-// Host is what the pipeline needs from a code host. Bitbucket can implement
-// it later.
-type Host interface {
-	// CreateDraftPR opens a draft PR, or a normal one where drafts are not
-	// available (free private repos); draft says which.
-	CreateDraftPR(dir, base, branch, title, body string) (number int, url string, draft bool, err error)
-	Comment(dir string, number int, body string) error
-	MarkReady(dir string, number int) error
-	HumanComments(dir string, number int, since time.Time) ([]Comment, error)
-	Mergeable(dir string, number int) (ok bool, status string, err error)
-	SquashMerge(dir string, number int, subject, body string) error
-}
-
-// GH implements Host with the gh CLI. Commands run in the repo or worktree
+// GH implements codehost.Host with the gh CLI. Commands run in the repo or worktree
 // dir, so gh picks the repo from its git remote.
 type GH struct {
 	Bin string // default "gh"
@@ -52,6 +29,7 @@ func (g GH) run(dir, stdin string, args ...string) (string, error) {
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
+	cmd.Env = secret.Strip(cmd.Environ()) // gh has its own login
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -61,6 +39,18 @@ func (g GH) run(dir, stdin string, args ...string) (string, error) {
 		return "", fmt.Errorf("gh %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil
+}
+
+// Check reports whether gh is installed and logged in.
+func (g GH) Check() error {
+	_, err := g.run("", "", "auth", "status", "--hostname", "github.com")
+	if errors.Is(err, exec.ErrNotFound) {
+		return errors.New("gh is not installed (brew install gh)")
+	}
+	if err != nil {
+		return fmt.Errorf("gh is not logged in (run gh auth login): %w", err)
+	}
+	return nil
 }
 
 func (g GH) CreateDraftPR(dir, base, branch, title, body string) (int, string, bool, error) {
@@ -96,7 +86,7 @@ func (g GH) CreateDraftPR(dir, base, branch, title, body string) (int, string, b
 }
 
 func (g GH) Comment(dir string, number int, body string) error {
-	_, err := g.run(dir, body+"\n\n"+Marker, "pr", "comment", strconv.Itoa(number), "--body-file", "-")
+	_, err := g.run(dir, body+"\n\n"+codehost.Marker, "pr", "comment", strconv.Itoa(number), "--body-file", "-")
 	return err
 }
 
@@ -107,7 +97,7 @@ func (g GH) MarkReady(dir string, number int) error {
 
 // HumanComments returns my comments, inline review comments and review bodies
 // created after since, minus the tool's own. Other people's are ignored.
-func (g GH) HumanComments(dir string, number int, since time.Time) ([]Comment, error) {
+func (g GH) HumanComments(dir string, number int, since time.Time) ([]codehost.Comment, error) {
 	me, err := g.run(dir, "", "api", "user", "--jq", ".login")
 	if err != nil {
 		return nil, err
@@ -116,7 +106,7 @@ func (g GH) HumanComments(dir string, number int, since time.Time) ([]Comment, e
 		return nil, fmt.Errorf("gh did not say who is logged in")
 	}
 	n := strconv.Itoa(number)
-	var all []Comment
+	var all []codehost.Comment
 	for _, q := range []struct{ path, jq string }{
 		{"repos/{owner}/{repo}/issues/" + n + "/comments", `.[] | {author: .user.login, body, created_at, html_url}`},
 		{"repos/{owner}/{repo}/pulls/" + n + "/comments", `.[] | {author: .user.login, body, path, line, created_at, html_url}`},
@@ -132,7 +122,7 @@ func (g GH) HumanComments(dir string, number int, since time.Time) ([]Comment, e
 		}
 		all = append(all, cs...)
 	}
-	return filterHuman(all, me, since), nil
+	return codehost.FilterHuman(all, me, since), nil
 }
 
 func (g GH) Mergeable(dir string, number int) (bool, string, error) {
@@ -170,8 +160,8 @@ func lastLine(s string) string {
 	return strings.TrimSpace(lines[len(lines)-1])
 }
 
-func parseComments(jsonLines string) ([]Comment, error) {
-	var out []Comment
+func parseComments(jsonLines string) ([]codehost.Comment, error) {
+	var out []codehost.Comment
 	sc := bufio.NewScanner(strings.NewReader(jsonLines))
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	for sc.Scan() {
@@ -179,37 +169,11 @@ func parseComments(jsonLines string) ([]Comment, error) {
 		if line == "" {
 			continue
 		}
-		var c Comment
+		var c codehost.Comment
 		if err := json.Unmarshal([]byte(line), &c); err != nil {
 			return nil, fmt.Errorf("parse comment: %w", err)
 		}
 		out = append(out, c)
 	}
 	return out, sc.Err()
-}
-
-// filterHuman keeps only my own comments. They reach the coding AI as orders
-// from the task's owner, and on a public repo anyone can comment.
-func filterHuman(cs []Comment, me string, since time.Time) []Comment {
-	var out []Comment
-	for _, c := range cs {
-		if !strings.EqualFold(c.Author, me) || strings.Contains(c.Body, Marker) || !c.CreatedAt.After(since) {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
-}
-
-// Format renders comments as feedback for the AI.
-func Format(cs []Comment) string {
-	var b strings.Builder
-	for _, c := range cs {
-		if c.Path != "" {
-			fmt.Fprintf(&b, "- %s:%d: %s\n", c.Path, c.Line, c.Body)
-		} else {
-			fmt.Fprintf(&b, "- %s\n", c.Body)
-		}
-	}
-	return b.String()
 }

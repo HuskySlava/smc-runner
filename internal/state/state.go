@@ -28,6 +28,13 @@ const (
 	Cancelled    = "cancelled"
 )
 
+// Milestones that move the linked Jira issue, in order.
+const (
+	StageCoding = 1 // coding started
+	StageReview = 2 // the AI approved the PR
+	StageMerged = 3
+)
+
 // Task is the runtime state of one task. Stored as JSON, so fields can be
 // added without migrations.
 type Task struct {
@@ -36,6 +43,8 @@ type Task struct {
 
 	Reason    string `json:"reason,omitempty"`     // why it needs me
 	StuckFrom string `json:"stuck_from,omitempty"` // state to go back to on retry
+
+	NeedsMeAt time.Time `json:"needs_me_at,omitzero"` // last reached a gate or got stuck
 
 	Branch   string `json:"branch,omitempty"`
 	Worktree string `json:"worktree,omitempty"`
@@ -47,6 +56,7 @@ type Task struct {
 	// What the current plan was made from; a change makes it stale.
 	TaskHash     string         `json:"task_hash,omitempty"`
 	BlockerPlans map[string]int `json:"blocker_plans,omitempty"` // blocker id → its plan version
+	Jira         *JiraIssue     `json:"jira,omitempty"`          // the copy every step uses; only planning sets it
 
 	CodeSession string `json:"code_session,omitempty"`
 	CodeRounds  int    `json:"code_rounds,omitempty"` // check failures + AI code review declines in a row
@@ -63,6 +73,40 @@ type Task struct {
 	PRNumber int       `json:"pr_number,omitempty"`
 	PRURL    string    `json:"pr_url,omitempty"`
 	ReadyAt  time.Time `json:"ready_at,omitzero"` // PR marked ready; my comments after this are feedback
+
+	Stage    int `json:"stage,omitempty"`     // furthest milestone reached; never goes back
+	OldStage int `json:"old_stage,omitempty"` // milestones up to this one were passed before smc saved them
+}
+
+// Reach records a milestone.
+func (t *Task) Reach(stage int) {
+	if t.Stage == 0 {
+		t.OldStage = stage - 1
+	}
+	t.Stage = max(t.Stage, stage)
+}
+
+// Triggers reports whether the task's milestone may move its Jira issue. Those
+// passed before smc saved them may not.
+func (t *Task) Triggers(stage int) bool { return t.Stage >= stage && stage > t.OldStage }
+
+// Got reports whether the task got as far as the milestone, also if that was
+// before smc saved them.
+func (t *Task) Got(stage int) bool {
+	st := t.State
+	if st == NeedsMe {
+		st = t.StuckFrom
+	}
+	n := t.Stage
+	switch st {
+	case Coding, Checks, CodeReview:
+		n = max(n, StageCoding)
+	case CodeApproval, Merging:
+		n = max(n, StageReview)
+	case Done:
+		n = max(n, StageMerged)
+	}
+	return n >= stage
 }
 
 // PlanIsApproved is true once I (or auto) approved the plan, including when
@@ -77,6 +121,32 @@ func (t *Task) PlanIsApproved() bool {
 		return true
 	}
 	return false
+}
+
+// JiraIssue is a saved copy of a Jira issue.
+type JiraIssue struct {
+	Key         string    `json:"key"` // as in the task file, even if Jira moved the issue
+	Title       string    `json:"title"`
+	Description string    `json:"description,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	ReadAt      time.Time `json:"read_at"`
+}
+
+// JiraCheck is the latest look at a task's Jira issue. It is stored apart
+// from Task, which a running step overwrites as a whole.
+type JiraCheck struct {
+	Key       string     `json:"key"`
+	At        time.Time  `json:"-"`               // when the read started; zero = check again now
+	Issue     *JiraIssue `json:"issue,omitempty"` // last good read of Key
+	Err       string     `json:"err,omitempty"`   // why the latest read failed
+	Temporary bool       `json:"temporary,omitempty"`
+}
+
+// JiraMove is how far a task's move of its Jira issue at one milestone got.
+type JiraMove struct {
+	From string // the issue's status before the latest try; empty = not tried
+	Done bool   // moved, refused or not needed: never try again
 }
 
 // Run is one AI step run, for logs and reports.
@@ -110,6 +180,18 @@ type Decision struct {
 	Message string
 }
 
+// Wait is a time a step could not go on (no free slot, usage limit).
+type Wait struct {
+	Why        string
+	Start, End time.Time // zero End = still waiting, or smc died while waiting
+}
+
+// Process is one run of smc on the project.
+type Process struct {
+	ID          int64
+	Start, Seen time.Time // Seen is kept fresh while it runs
+}
+
 type Store struct{ db *sql.DB }
 
 // DataVersion is the format of state.db, kept in its user_version. Bump it
@@ -117,7 +199,8 @@ type Store struct{ db *sql.DB }
 // renamed state or field, a changed column, or a new field that must survive.
 // If the old data needs converting, do it in Open before the new version is
 // stamped. 0 is a database from before versioning; its format is 1.
-const DataVersion = 1
+// 2 added the Jira issue copy and milestones to tasks.
+const DataVersion = 2
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -128,6 +211,12 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id TEXT, at TEXT, kind TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS decisions (task_id TEXT, gate TEXT, approve INTEGER, message TEXT, at TEXT,
 	PRIMARY KEY (task_id, gate));
+CREATE TABLE IF NOT EXISTS jira_checks (task_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
+	reset_at INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jira_moves (task_id TEXT, stage INTEGER, from_status TEXT NOT NULL DEFAULT '',
+	done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, stage));
+CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY, task_id TEXT, why TEXT, started_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS processes (id INTEGER PRIMARY KEY, started_at TEXT, seen_at TEXT);
 `
 
 // Open opens (and creates) the store. Safe to use from two processes at once
@@ -266,7 +355,16 @@ func (s *Store) HasDecision(taskID, gate string) (bool, error) {
 
 // Events returns the task's latest events, newest first.
 func (s *Store) Events(taskID string, limit int) ([]Event, error) {
-	rows, err := s.db.Query(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
+	return s.events(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
+}
+
+// AllEvents returns every event of the task, oldest first.
+func (s *Store) AllEvents(taskID string) ([]Event, error) {
+	return s.events(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id`, taskID)
+}
+
+func (s *Store) events(query string, args ...any) ([]Event, error) {
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -295,4 +393,199 @@ func (s *Store) TakeDecision(taskID, gate string) (*Decision, error) {
 	return d, err
 }
 
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+// JiraCheck returns the latest look at the task's Jira issue, or an empty one.
+func (s *Store) JiraCheck(taskID string) (*JiraCheck, error) {
+	c := &JiraCheck{}
+	var at int64
+	var data string
+	err := s.db.QueryRow(`SELECT at, data FROM jira_checks WHERE task_id = ?`, taskID).Scan(&at, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if at != 0 {
+		c.At = time.Unix(0, at)
+	}
+	return c, json.Unmarshal([]byte(data), c)
+}
+
+// PutJiraCheck saves a look at the issue, unless a newer one is stored or the
+// read started before the last reset.
+func (s *Store) PutJiraCheck(taskID string, c *JiraCheck) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO jira_checks (task_id, at, data) VALUES (?,?,?)
+		ON CONFLICT(task_id) DO UPDATE SET at = excluded.at, data = excluded.data
+		WHERE excluded.at >= jira_checks.at AND excluded.at >= jira_checks.reset_at`,
+		taskID, c.At.UnixNano(), string(b))
+	return err
+}
+
+// ResetJiraCheck forgets the error and makes the next check due now. A read
+// that started before now can't bring the old error back.
+func (s *Store) ResetJiraCheck(taskID string, now time.Time) error {
+	_, err := s.db.Exec(`UPDATE jira_checks SET at = 0, reset_at = ?, data = json_remove(data, '$.err', '$.temporary')
+		WHERE task_id = ?`, now.UnixNano(), taskID)
+	return err
+}
+
+// JiraMoves returns every saved move, by task id and stage. They are stored
+// apart from Task, which a running step overwrites as a whole.
+func (s *Store) JiraMoves() (map[string]map[int]JiraMove, error) {
+	rows, err := s.db.Query(`SELECT task_id, stage, from_status, done FROM jira_moves`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[int]JiraMove{}
+	for rows.Next() {
+		var id string
+		var stage int
+		var m JiraMove
+		if err := rows.Scan(&id, &stage, &m.From, &m.Done); err != nil {
+			return nil, err
+		}
+		if out[id] == nil {
+			out[id] = map[int]JiraMove{}
+		}
+		out[id][stage] = m
+	}
+	return out, rows.Err()
+}
+
+// TryJiraMove records that the tasks' issue is about to be moved out of the
+// status from. It leaves finished moves alone.
+func (s *Store) TryJiraMove(ids []string, stage int, from string) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if _, err := tx.Exec(`INSERT INTO jira_moves (task_id, stage, from_status) VALUES (?,?,?)
+				ON CONFLICT(task_id, stage) DO UPDATE SET from_status = excluded.from_status WHERE done = 0`,
+				id, stage, from); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// FinishJiraMove marks the move as done for good, with an event on each task
+// unless event is empty.
+func (s *Store) FinishJiraMove(ids []string, stage int, event string) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		for _, id := range ids {
+			res, err := tx.Exec(`INSERT INTO jira_moves (task_id, stage, done) VALUES (?,?,1)
+				ON CONFLICT(task_id, stage) DO UPDATE SET done = 1 WHERE done = 0`, id, stage)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n == 0 || event == "" {
+				continue
+			}
+			if _, err := tx.Exec(`INSERT INTO events (task_id, at, kind, detail) VALUES (?,?,'jira',?)`, id, now(), event); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) inTx(f func(*sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // does nothing after the commit
+	if err := f(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// StartWait records that a task started waiting and returns the wait's id.
+func (s *Store) StartWait(taskID, why string, at time.Time) (int64, error) {
+	return s.insert(`INSERT INTO waits (task_id, why, started_at) VALUES (?,?,?)`, taskID, why, stamp(at))
+}
+
+// EndWait records that the wait is over.
+func (s *Store) EndWait(id int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE waits SET ended_at = ? WHERE id = ?`, stamp(at), id)
+	return err
+}
+
+// DropWait forgets a wait too short to matter.
+func (s *Store) DropWait(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM waits WHERE id = ?`, id)
+	return err
+}
+
+// Waits returns a task's waits, oldest first.
+func (s *Store) Waits(taskID string) ([]Wait, error) {
+	rows, err := s.db.Query(`SELECT why, started_at, COALESCE(ended_at, '') FROM waits WHERE task_id = ? ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Wait
+	for rows.Next() {
+		var w Wait
+		var start, end string
+		if err := rows.Scan(&w.Why, &start, &end); err != nil {
+			return nil, err
+		}
+		w.Start, _ = time.Parse(time.RFC3339Nano, start)
+		w.End, _ = time.Parse(time.RFC3339Nano, end) // stays zero while open
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// StartProcess records that smc started running the project and returns the
+// process's id.
+func (s *Store) StartProcess(at time.Time) (int64, error) {
+	return s.insert(`INSERT INTO processes (started_at, seen_at) VALUES (?,?)`, stamp(at), stamp(at))
+}
+
+// SeenProcess records that the process was still running at the given time.
+func (s *Store) SeenProcess(id int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE processes SET seen_at = ? WHERE id = ?`, stamp(at), id)
+	return err
+}
+
+// Processes returns every run of smc on the project, oldest first.
+func (s *Store) Processes() ([]Process, error) {
+	rows, err := s.db.Query(`SELECT id, started_at, seen_at FROM processes ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Process
+	for rows.Next() {
+		var p Process
+		var start, seen string
+		if err := rows.Scan(&p.ID, &start, &seen); err != nil {
+			return nil, err
+		}
+		p.Start, _ = time.Parse(time.RFC3339Nano, start)
+		p.Seen, _ = time.Parse(time.RFC3339Nano, seen)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) insert(query string, args ...any) (int64, error) {
+	res, err := s.db.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func now() string { return stamp(time.Now()) }
+
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }

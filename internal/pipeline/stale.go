@@ -24,8 +24,8 @@ func inPlanning(s *state.Task) bool {
 }
 
 // Stale says why a plan no longer fits: the task file changed, its
-// dependencies changed, or a blocker was re-planned. Only plans that are not
-// coded yet can be stale.
+// dependencies changed, a blocker was re-planned, or the Jira issue's text
+// changed. Only plans that are not coded yet can be stale.
 func Stale(store *state.Store, t *task.Task, s *state.Task) (string, error) {
 	if s.PlanVersion == 0 || !inPlanning(s) {
 		return "", nil
@@ -52,16 +52,25 @@ func Stale(store *state.Store, t *task.Task, s *state.Task) (string, error) {
 			return fmt.Sprintf("plan of %s changed", id), nil
 		}
 	}
+	c, err := store.JiraCheck(t.ID)
+	if err != nil {
+		return "", err
+	}
+	if jiraEdited(t, s, c) {
+		return "Jira issue changed", nil
+	}
 	return "", nil
+}
+
+// codingStarted is true from coding until the merge, also while stuck there.
+func codingStarted(s *state.Task) bool {
+	return !inPlanning(s) && s.State != state.Done && s.State != state.Cancelled && s.State != state.New
 }
 
 // ChangedLate reports a task file edited after coding started; the change is
 // not applied, so the UI should say so.
 func ChangedLate(t *task.Task, s *state.Task) bool {
-	if s.TaskHash == "" || s.TaskHash == t.Hash || inPlanning(s) {
-		return false
-	}
-	return s.State != state.Done && s.State != state.Cancelled && s.State != state.New
+	return s.TaskHash != "" && s.TaskHash != t.Hash && codingStarted(s)
 }
 
 // Replan resets a task to plan from scratch.
