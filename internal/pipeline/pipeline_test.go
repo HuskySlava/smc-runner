@@ -13,6 +13,7 @@ import (
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
+	"smc-runner/internal/secret"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
 )
@@ -239,6 +240,30 @@ func TestChecksFailThenFix(t *testing.T) {
 	for _, c := range v.fc.calls {
 		if strings.HasSuffix(c.LogPath, "-code.jsonl") && c.Resume != "" && !strings.Contains(c.Prompt, "Check failed") {
 			t.Fatalf("fix prompt should carry check output: %q", c.Prompt)
+		}
+	}
+}
+
+func TestChecksDontGetSecrets(t *testing.T) {
+	v := newEnv(t, nil)
+	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv("SMC_TEST_PLAIN", "still-here")
+	dir := t.TempDir()
+	out, err := v.e.runCheck("SA-1", dir, "env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, _ := filepath.Glob(filepath.Join(v.e.taskDir("logs", "SA-1"), "*-check.log"))
+	if len(logs) != 1 {
+		t.Fatalf("logs = %v", logs)
+	}
+	log, _ := os.ReadFile(logs[0])
+	for _, s := range []string{out, string(log)} {
+		if strings.Contains(s, secret.JiraToken) || strings.Contains(s, "tok-should-not-leak") {
+			t.Errorf("token reached the check:\n%s", s)
+		}
+		if !strings.Contains(s, "SMC_TEST_PLAIN=still-here") || !strings.Contains(s, "PWD="+dir) {
+			t.Errorf("the rest of the environment should stay:\n%s", s)
 		}
 	}
 }

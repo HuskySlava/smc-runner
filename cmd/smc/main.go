@@ -25,6 +25,7 @@ import (
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/github"
+	"smc-runner/internal/jira"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -45,6 +46,7 @@ const usage = `smc - run coding tasks through Claude Code
   smc decline [-m msg] <project-dir> <task-id>
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
   smc cancel  <project-dir> <task-id>
+  smc jira    <KEY>                     show a Jira issue and where it can move (changes nothing)
 
 Flags go before the arguments. Global config: ` + "%s" + `
 `
@@ -104,6 +106,8 @@ func main() {
 		err = need(args, 2, func() error { return retry(args[0], args[1], *msg) })
 	case "cancel":
 		err = need(args, 2, func() error { return cancel(args[0], args[1]) })
+	case "jira":
+		err = need(args, 1, func() error { return jiraIssue(*cfgPath, args[0], os.Stdout) })
 	default:
 		fmt.Fprintf(os.Stderr, usage, config.GlobalPath())
 		os.Exit(2)
@@ -478,6 +482,37 @@ func show(dir, id string) error {
 	}
 	fmt.Fprintf(w, "total\t\t\t%s\t$%.2f\t(estimate, not your bill)\n", (time.Duration(dur) * time.Millisecond).Round(time.Second), cost)
 	return w.Flush()
+}
+
+// jiraIssue prints an issue and the statuses it can move to. It only reads.
+func jiraIssue(cfgPath, key string, out io.Writer) error {
+	g, err := config.LoadGlobal(cfgPath)
+	if err != nil {
+		return err
+	}
+	c, err := jira.New(g.Jira.URL, g.Jira.Email)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	is, err := c.Issue(ctx, key)
+	if err != nil {
+		return err
+	}
+	ts, err := c.Transitions(ctx, key)
+	if err != nil {
+		return err
+	}
+	moves := "none"
+	if len(ts) > 0 {
+		moves = strings.Join(jira.Targets(ts), ", ")
+	}
+	fmt.Fprintf(out, "%s - %s\nstatus:      %s (%s)\nlink:        %s\ncan move to: %s\n",
+		is.Key, is.Summary, is.Status.Name, is.Status.Category, is.URL, moves)
+	if is.Description != "" {
+		fmt.Fprintf(out, "\n%s\n", is.Description)
+	}
+	return nil
 }
 
 //go:embed guide.md
