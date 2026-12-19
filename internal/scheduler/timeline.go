@@ -16,7 +16,7 @@ type Timeline struct {
 }
 
 // Timeline builds the project's timeline. It reads every event of every
-// task, so don't call it on each page render.
+// task, so call it only where it is shown, and once per page render.
 func (p *Project) Timeline() (Timeline, error) {
 	p.mu.Lock()
 	tasks, process := p.tasks, p.process
