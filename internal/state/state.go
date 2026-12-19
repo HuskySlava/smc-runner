@@ -131,6 +131,18 @@ type Decision struct {
 	Message string
 }
 
+// Wait is a time a step could not go on (no free slot, usage limit).
+type Wait struct {
+	Why        string
+	Start, End time.Time // zero End = still waiting, or smc died while waiting
+}
+
+// Process is one run of smc on the project.
+type Process struct {
+	ID          int64
+	Start, Seen time.Time // Seen is kept fresh while it runs
+}
+
 type Store struct{ db *sql.DB }
 
 const schema = `
@@ -144,6 +156,8 @@ CREATE TABLE IF NOT EXISTS decisions (task_id TEXT, gate TEXT, approve INTEGER, 
 	PRIMARY KEY (task_id, gate));
 CREATE TABLE IF NOT EXISTS jira_checks (task_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
 	reset_at INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY, task_id TEXT, why TEXT, started_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS processes (id INTEGER PRIMARY KEY, started_at TEXT, seen_at TEXT);
 `
 
 // Open opens (and creates) the store. Safe to use from two processes at once
@@ -263,7 +277,16 @@ func (s *Store) HasDecision(taskID, gate string) (bool, error) {
 
 // Events returns the task's latest events, newest first.
 func (s *Store) Events(taskID string, limit int) ([]Event, error) {
-	rows, err := s.db.Query(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
+	return s.events(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
+}
+
+// AllEvents returns every event of the task, oldest first.
+func (s *Store) AllEvents(taskID string) ([]Event, error) {
+	return s.events(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id`, taskID)
+}
+
+func (s *Store) events(query string, args ...any) ([]Event, error) {
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -332,4 +355,85 @@ func (s *Store) ResetJiraCheck(taskID string, now time.Time) error {
 	return err
 }
 
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+// StartWait records that a task started waiting and returns the wait's id.
+func (s *Store) StartWait(taskID, why string, at time.Time) (int64, error) {
+	return s.insert(`INSERT INTO waits (task_id, why, started_at) VALUES (?,?,?)`, taskID, why, stamp(at))
+}
+
+// EndWait records that the wait is over.
+func (s *Store) EndWait(id int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE waits SET ended_at = ? WHERE id = ?`, stamp(at), id)
+	return err
+}
+
+// DropWait forgets a wait too short to matter.
+func (s *Store) DropWait(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM waits WHERE id = ?`, id)
+	return err
+}
+
+// Waits returns a task's waits, oldest first.
+func (s *Store) Waits(taskID string) ([]Wait, error) {
+	rows, err := s.db.Query(`SELECT why, started_at, COALESCE(ended_at, '') FROM waits WHERE task_id = ? ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Wait
+	for rows.Next() {
+		var w Wait
+		var start, end string
+		if err := rows.Scan(&w.Why, &start, &end); err != nil {
+			return nil, err
+		}
+		w.Start, _ = time.Parse(time.RFC3339Nano, start)
+		w.End, _ = time.Parse(time.RFC3339Nano, end) // stays zero while open
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// StartProcess records that smc started running the project and returns the
+// process's id.
+func (s *Store) StartProcess(at time.Time) (int64, error) {
+	return s.insert(`INSERT INTO processes (started_at, seen_at) VALUES (?,?)`, stamp(at), stamp(at))
+}
+
+// SeenProcess records that the process was still running at the given time.
+func (s *Store) SeenProcess(id int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE processes SET seen_at = ? WHERE id = ?`, stamp(at), id)
+	return err
+}
+
+// Processes returns every run of smc on the project, oldest first.
+func (s *Store) Processes() ([]Process, error) {
+	rows, err := s.db.Query(`SELECT id, started_at, seen_at FROM processes ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Process
+	for rows.Next() {
+		var p Process
+		var start, seen string
+		if err := rows.Scan(&p.ID, &start, &seen); err != nil {
+			return nil, err
+		}
+		p.Start, _ = time.Parse(time.RFC3339Nano, start)
+		p.Seen, _ = time.Parse(time.RFC3339Nano, seen)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) insert(query string, args ...any) (int64, error) {
+	res, err := s.db.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func now() string { return stamp(time.Now()) }
+
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }

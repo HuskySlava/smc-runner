@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"smc-runner/internal/codehost"
+	"smc-runner/internal/secret"
 )
 
 func TestPRNumber(t *testing.T) {
@@ -85,6 +86,21 @@ func TestCheck(t *testing.T) {
 	}
 	if err := (GH{Bin: "smc-no-such-gh"}).Check(); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatalf("missing: %v", err)
+	}
+}
+
+func TestGHDoesntGetSecrets(t *testing.T) {
+	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv(secret.BitbucketToken, "tok-should-not-leak")
+	t.Setenv("GH_TOKEN", "gh-own-login")
+	bin := filepath.Join(t.TempDir(), "gh")
+	os.WriteFile(bin, []byte("#!/bin/sh\nenv\n"), 0o755)
+	out, err := GH{Bin: bin}.run(t.TempDir(), "")
+	if err != nil || !strings.Contains(out, "GH_TOKEN=gh-own-login") {
+		t.Fatalf("gh should keep its own login: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "tok-should-not-leak") {
+		t.Fatalf("token reached gh:\n%s", out)
 	}
 }
 

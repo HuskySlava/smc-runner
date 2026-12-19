@@ -368,6 +368,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 	s.Feedback, s.FeedbackFromHuman = feedback(v), false
 	if s.PlanRounds >= e.Proj.Retries.PlanReview {
 		s.State = state.Planning // where a retry continues
+		// retryState in timeline.go knows this wording.
 		return stuck("plan review declined %d times in a row", s.PlanRounds)
 	}
 	s.State = state.Planning
@@ -456,6 +457,7 @@ func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
 		s.FeedbackFromHuman = false
 		s.State = state.Coding
 		if s.CodeRounds >= e.Proj.Retries.CodeFix {
+			// retryState in timeline.go knows this wording.
 			return false, stuck("checks failed (%s), %d fix rounds in a row", c, s.CodeRounds)
 		}
 		return false, nil
@@ -528,6 +530,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 	s.Feedback, s.FeedbackFromHuman = feedback(v), false
 	s.State = state.Coding
 	if s.CodeRounds >= e.Proj.Retries.CodeFix {
+		// retryState in timeline.go knows this wording.
 		return stuck("code review declined, %d fix rounds in a row", s.CodeRounds)
 	}
 	return nil
@@ -583,7 +586,11 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	defer lock.(*sync.Mutex).Unlock()
 
 	// Restart after the merge went through: just finish up.
-	if _, status, err := host.Mergeable(repo, s.PRNumber); err == nil && strings.HasPrefix(status, "MERGED") {
+	_, status, err := host.Mergeable(repo, s.PRNumber)
+	if err != nil {
+		return stuck("check PR: %v", err) // it may have merged: don't push to it
+	}
+	if strings.HasPrefix(status, "MERGED") {
 		e.say("%s: PR already merged; cleaning up", t.ID)
 		e.cleanup(t, s)
 		return nil
@@ -622,7 +629,6 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	}
 	subject := CommitSubject(e.Proj.CommitFormat, t, sum.Summary)
 
-	var status string
 	for i := range 5 {
 		ok, st, err := host.Mergeable(repo, s.PRNumber)
 		if err != nil {
@@ -631,6 +637,11 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 		status = st
 		if ok {
 			break
+		}
+		if strings.HasPrefix(st, "MERGED") { // by hand, in the meantime
+			e.say("%s: PR already merged; cleaning up", t.ID)
+			e.cleanup(t, s)
+			return nil
 		}
 		if !strings.Contains(st, "UNKNOWN") || i == 4 {
 			return stuck("PR is not mergeable (%s)", st)
@@ -779,7 +790,7 @@ func (e *Engine) verdict(ctx context.Context, id, step string, st claude.Step) (
 // retries after a usage limit reset.
 func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*claude.Result, error) {
 	for {
-		if err := e.waitForUsage(ctx); err != nil {
+		if err := e.waitForUsage(ctx, id); err != nil {
 			return nil, err
 		}
 		logDir := e.taskDir("logs", id)
@@ -789,7 +800,7 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 		n, _ := filepath.Glob(filepath.Join(logDir, "*"))
 		st.LogPath = filepath.Join(logDir, fmt.Sprintf("%02d-%s.jsonl", len(n)+1, step))
 
-		if err := e.acquire(ctx); err != nil {
+		if err := e.acquire(ctx, id); err != nil {
 			return nil, err
 		}
 		e.say("%s: %s (%s)…", id, step, st.Model)
@@ -810,7 +821,10 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 				e.say("%s: usage limit hit; waiting until %s", id, at.Format("Jan 2 15:04"))
 				e.Usage.recordHit(LimitHit{At: e.Now(), Until: at, Why: "limit hit"})
 				e.Store.Event(id, "usage", "limit hit; waiting until "+at.Format(time.RFC3339))
-				if err := e.Sleep(ctx, at.Sub(e.Now())+time.Minute); err != nil {
+				stop := e.startWait(id, waitUsage)
+				err := e.Sleep(ctx, at.Sub(e.Now())+time.Minute)
+				stop()
+				if err != nil {
 					return nil, err
 				}
 				continue
@@ -830,13 +844,14 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 }
 
 // waitForUsage sleeps while any usage window is at or over the pause level.
-func (e *Engine) waitForUsage(ctx context.Context) error {
+func (e *Engine) waitForUsage(ctx context.Context, id string) error {
 	until, why := e.Usage.pauseUntil(e.Now())
 	if until.IsZero() {
 		return nil
 	}
 	e.say("usage %s at or over %.0f%%; pausing until %s", why, e.Usage.PauseAt*100, until.Format("Jan 2 15:04"))
 	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why + " over pause level"})
+	defer e.startWait(id, waitUsage)()
 	if err := e.Sleep(ctx, until.Sub(e.Now())+time.Minute); err != nil {
 		return err
 	}
@@ -844,7 +859,27 @@ func (e *Engine) waitForUsage(ctx context.Context) error {
 	return nil
 }
 
-func (e *Engine) acquire(ctx context.Context) error {
+// startWait records that the task's step can't go on; stop records the end.
+// Waits under minWait are forgotten.
+func (e *Engine) startWait(id, why string) (stop func()) {
+	start := e.Now().Round(0) // wall clock: a sleeping laptop counts
+	row, err := e.Store.StartWait(id, why, start)
+	if err != nil {
+		return func() {}
+	}
+	return func() {
+		end := e.Now().Round(0)
+		if end.Sub(start) < minWait {
+			e.Store.DropWait(row)
+			return
+		}
+		e.Store.EndWait(row, end)
+	}
+}
+
+// acquire takes a slot in every limiter, waiting for a free one.
+func (e *Engine) acquire(ctx context.Context, id string) error {
+	defer e.startWait(id, waitSlot)()
 	for i, l := range e.Slots {
 		if err := l.acquire(ctx); err != nil {
 			for _, held := range e.Slots[:i] {

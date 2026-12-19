@@ -222,6 +222,85 @@ func TestGanttPlanAheadAndOrder(t *testing.T) {
 	}
 }
 
+func TestTimeline(t *testing.T) {
+	// D finishes, B waits for A to merge, U can't start before C's plan is approved.
+	proj, _, sh := newProject(t, "manual", map[string]string{"A": "", "B": "A, D", "C": "", "D": "", "U": "C"})
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	settle(t, p)
+	approve(p, "A", state.PlanApproval)
+	approve(p, "D", state.PlanApproval)
+	settle(t, p)
+	approve(p, "D", state.CodeApproval)
+	approve(p, "B", state.PlanApproval)
+	settle(t, p)
+	if got := states(t, p); got["D"] != state.Done || got["B"] != state.PlanApproved || got["U"] != state.New {
+		t.Fatalf("states: %v", got)
+	}
+
+	tl, err := p.Timeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, ph := range tl.Tasks["D"] {
+		if ph.End.IsZero() {
+			t.Fatalf("D is done but has an open phase: %+v", ph)
+		}
+		if ph.Kind != pipeline.KindYou { // there only if this machine is slow
+			kinds = append(kinds, ph.Kind)
+		}
+	}
+	if got := strings.Join(kinds, " "); got != "plan review code tests review merge" {
+		t.Fatalf("D: %s", got)
+	}
+	b := tl.Tasks["B"]
+	if len(b) == 0 || b[len(b)-1].Kind != pipeline.KindWait || b[len(b)-1].Note != "for A to merge" || !b[len(b)-1].End.IsZero() {
+		t.Fatalf("B should wait for A: %+v", b)
+	}
+	if u, ok := tl.Tasks["U"]; !ok || len(u) != 0 {
+		t.Fatalf("U has not started: %+v %v", u, ok)
+	}
+	if len(tl.Off) != 0 {
+		t.Fatalf("no process was recorded, so no gap is known: %+v", tl.Off)
+	}
+}
+
+func TestTrack(t *testing.T) {
+	proj, _, sh := newProject(t, "manual", nil)
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	stop := p.Track()
+	ps, _ := p.Store.Processes()
+	if len(ps) != 1 {
+		t.Fatalf("processes: %+v", ps)
+	}
+
+	// Our own last-seen time may be old; we are clearly running.
+	p.Store.SeenProcess(ps[0].ID, time.Now().Add(-time.Hour))
+	if tl, err := p.Timeline(); err != nil || len(tl.Off) != 0 {
+		t.Fatalf("off while running: %+v %v", tl.Off, err)
+	}
+
+	stop()
+	ps, _ = p.Store.Processes()
+	if len(ps) != 1 || ps[0].Seen.Before(ps[0].Start) {
+		t.Fatalf("processes after stop: %+v", ps)
+	}
+
+	// Now it's somebody else's old row: smc is off.
+	p.Store.SeenProcess(ps[0].ID, time.Now().Add(-time.Hour))
+	if tl, err := p.Timeline(); err != nil || len(tl.Off) != 1 || !tl.Off[0].End.IsZero() {
+		t.Fatalf("want one open gap: %+v %v", tl.Off, err)
+	}
+}
+
 func TestEditedTaskIsReplanned(t *testing.T) {
 	proj, fc, sh := newProject(t, "manual", map[string]string{"A": "", "B": "A"})
 	p, _ := Open(proj, sh)

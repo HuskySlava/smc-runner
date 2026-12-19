@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"smc-runner/internal/codehost"
+	"smc-runner/internal/secret"
 )
 
 // GH implements codehost.Host with the gh CLI. Commands run in the repo or worktree
@@ -28,6 +29,7 @@ func (g GH) run(dir, stdin string, args ...string) (string, error) {
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
+	cmd.Env = secret.Strip(cmd.Environ()) // gh has its own login
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}

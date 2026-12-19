@@ -11,7 +11,7 @@ Tasks without dependencies run in parallel. A task is planned once its blockers'
 
 ```
 <project>/            # this folder
-  <repo-a>/           # each subfolder is a git repo with an origin on a code host (only GitHub works for now)
+  <repo-a>/           # each subfolder is a git repo with an origin on GitHub or Bitbucket Cloud
   <repo-b>/
   .smc/
     project.yaml      # you write this
@@ -24,7 +24,7 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 
 ## Wizard steps
 
-1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. Only GitHub works for now; Bitbucket is recognized but not supported yet. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
+1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. GitHub (github.com) and Bitbucket Cloud (bitbucket.org) work; company-hosted Bitbucket doesn't. For Bitbucket repos, also go through "Bitbucket setup" below. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
 2. **Checks per repo.** Propose the commands that must pass before a PR opens, based on what's there:
    - `go.mod` → `go test ./...`, `go vet ./...`
    - `package.json` → the `test`, `lint` and `typecheck` scripts that exist, e.g. `npm test`, `npm run lint`
@@ -37,6 +37,22 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 5. **Build the gantt.** Ask what the human wants built: a goal, a spec, or a list. Break it into tasks (rules below), then show the list as `ID · title · repo · after` and ask for changes before writing files.
 6. **Write the task files** and run `smc check` (below).
 7. **Tell the human how to start:** `smc add <project dir>` once, then `smc serve`, and open http://127.0.0.1:7777.
+
+## Bitbucket setup
+
+Only for repos on bitbucket.org. The human does steps 1 and 2. **Never ask for the token, and never write it to a file.**
+
+1. At id.atlassian.com > Security, create an **API token with scopes**, for the **Bitbucket** app, with `read:repository:bitbucket`, `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket`.
+2. Export it as `SMC_BITBUCKET_TOKEN` in the shell or service that runs smc.
+3. Set the email of the account that owns the token in the global config, `~/.config/smc-runner/config.yaml` (without it, smc uses `jira.email`):
+   ```yaml
+   bitbucket:
+     email: me@company.com
+   ```
+4. Git push and fetch use the human's own git setup (SSH), not the token.
+5. `smc check` tests reading only, not the write scope. Advise trying one small task on a throwaway repo first.
+
+smc doesn't wait for Pipelines builds, so put what must pass into the repo's `checks:`.
 
 ## project.yaml
 
@@ -105,7 +121,7 @@ To create a task file from a Jira issue, run `smc jira add <KEY> --repo <name>` 
 
 ## Validate
 
-Run `smc check <project dir>`. It prints `ok` or a list of problems: a repo folder that isn't a git repo or has no `origin/<base_branch>`, a code host that is unknown, not supported yet or not logged in, a broken task header, a missing field, a malformed `jira` key, a repo not in project.yaml, an unknown dependency or a cycle. Fix them and run it again.
+Run `smc check <project dir>`. It prints `ok` or a list of problems: a repo folder that isn't a git repo or has no `origin/<base_branch>`, a code host that is unknown or not logged in, a Bitbucket token or email that is not set, a Bitbucket repo that can't be read, a broken task header, a missing field, a malformed `jira` key, a repo not in project.yaml, an unknown dependency or a cycle. Fix them and run it again.
 
 ## Later changes
 

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -117,5 +118,100 @@ func TestRunsAndEvents(t *testing.T) {
 	ev, err := s.Events("SA-1", 10)
 	if err != nil || len(ev) != 2 || ev[0].Detail != "plan_approval" || ev[0].At.IsZero() {
 		t.Fatalf("events: %+v %v", ev, err)
+	}
+	s.Event("SA-2", "state", "planning")
+	ev, err = s.AllEvents("SA-1")
+	if err != nil || len(ev) != 2 || ev[0].Detail != "plan_review" || ev[1].Detail != "plan_approval" {
+		t.Fatalf("all events: %+v %v", ev, err)
+	}
+}
+
+func TestWaits(t *testing.T) {
+	s := open(t)
+	start := time.Date(2026, 12, 16, 12, 0, 0, 5000, time.UTC)
+	a, err := s.StartWait("SA-1", "for a free slot", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := s.StartWait("SA-1", "short", start.Add(time.Minute))
+	s.StartWait("SA-2", "other task", start)
+	s.StartWait("SA-1", "Claude usage limit", start.Add(time.Hour))
+	if err := s.EndWait(a, start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropWait(b); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.Waits("SA-1")
+	if err != nil || len(ws) != 2 {
+		t.Fatalf("got %+v %v", ws, err)
+	}
+	if ws[0] != (Wait{"for a free slot", start, start.Add(time.Minute)}) {
+		t.Fatalf("closed wait: %+v", ws[0])
+	}
+	if ws[1] != (Wait{Why: "Claude usage limit", Start: start.Add(time.Hour)}) {
+		t.Fatalf("open wait: %+v", ws[1])
+	}
+}
+
+func TestProcesses(t *testing.T) {
+	s := open(t)
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	a, err := s.StartProcess(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := s.StartProcess(start.Add(time.Hour))
+	if err := s.SeenProcess(a, start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := s.Processes()
+	if err != nil || len(ps) != 2 {
+		t.Fatalf("got %+v %v", ps, err)
+	}
+	if ps[0] != (Process{a, start, start.Add(time.Minute)}) || ps[1] != (Process{b, start.Add(time.Hour), start.Add(time.Hour)}) {
+		t.Fatalf("got %+v", ps)
+	}
+}
+
+// A state.db from before waits and processes were saved keeps working.
+func TestOpenOldStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
+		CREATE TABLE runs (
+			id INTEGER PRIMARY KEY, task_id TEXT, step TEXT, session_id TEXT, subtype TEXT, is_error INTEGER,
+			cost_usd REAL, turns INTEGER, input_tokens INTEGER, output_tokens INTEGER, duration_ms INTEGER,
+			log_path TEXT, started_at TEXT);
+		CREATE TABLE events (id INTEGER PRIMARY KEY, task_id TEXT, at TEXT, kind TEXT, detail TEXT);
+		CREATE TABLE decisions (task_id TEXT, gate TEXT, approve INTEGER, message TEXT, at TEXT,
+			PRIMARY KEY (task_id, gate));
+		INSERT INTO events (task_id, at, kind, detail) VALUES ('SA-1', '2026-12-16T12:00:00.5Z', 'state', 'planning');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ev, err := s.AllEvents("SA-1")
+	if err != nil || len(ev) != 1 || ev[0].Detail != "planning" || ev[0].At.IsZero() {
+		t.Fatalf("old events: %+v %v", ev, err)
+	}
+	if ws, err := s.Waits("SA-1"); err != nil || len(ws) != 0 {
+		t.Fatalf("waits: %+v %v", ws, err)
+	}
+	if _, err := s.StartWait("SA-1", "for a free slot", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartProcess(time.Now()); err != nil {
+		t.Fatal(err)
 	}
 }

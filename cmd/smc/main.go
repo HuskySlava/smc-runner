@@ -25,6 +25,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"smc-runner/internal/bitbucket"
 	"smc-runner/internal/claude"
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
@@ -77,7 +78,13 @@ func main() {
 	case "status":
 		err = need(args, 1, func() error { return status(args[0]) })
 	case "check":
-		err = need(args, 1, func() error { return check(args[0], hosts()) })
+		err = need(args, 1, func() error {
+			g, err := config.LoadGlobal(*cfgPath)
+			if err != nil {
+				return err
+			}
+			return check(args[0], hosts(g))
+		})
 	case "show":
 		err = need(args, 2, func() error { return show(args[0], args[1]) })
 	case "run":
@@ -167,8 +174,11 @@ func (p *project) task(id string) (*task.Task, error) {
 }
 
 // hosts are the supported code hosts.
-func hosts() codehost.Hosts {
-	return codehost.Hosts{codehost.GitHub: github.GH{}}
+func hosts(g *config.Global) codehost.Hosts {
+	return codehost.Hosts{
+		codehost.GitHub:    github.GH{},
+		codehost.Bitbucket: bitbucket.Cloud{Email: g.BitbucketEmail()},
+	}
 }
 
 // jiraReader reads issues with the jira: settings as they are now, so a fix in
@@ -191,7 +201,7 @@ func (r jiraReader) Issue(ctx context.Context, key string) (*jira.Issue, error) 
 func shared(g *config.Global, cfgPath string, out io.Writer) scheduler.Shared {
 	return scheduler.Shared{
 		Claude:  claude.Runner{Bin: g.Claude.Bin, Env: g.Claude.Env},
-		Hosts:   hosts(),
+		Hosts:   hosts(g),
 		Jira:    jiraReader{cfgPath},
 		JiraURL: strings.TrimRight(strings.TrimSpace(g.Jira.URL), "/"),
 		Usage:   &pipeline.Usage{PauseAt: g.Limits.UsagePauseAt},
@@ -215,6 +225,7 @@ func run(cfgPath, dir, id string) error {
 	if t == nil {
 		return fmt.Errorf("no task %s in %s", id, filepath.Join(config.SMCDir(sp.Dir()), "tasks"))
 	}
+	defer sp.Track()()
 	p := &project{cfg: sp.Cfg, store: sp.Store}
 	e := sp.Engine
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -438,7 +449,7 @@ func check(dir string, hosts codehost.Hosts) error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	checked := map[string]bool{} // each host is checked once
+	usable := map[string]bool{} // by host name; each host is checked once
 	var hostBad []string
 	for _, name := range names {
 		rd := filepath.Join(cfg.Dir, name)
@@ -452,10 +463,18 @@ func check(dir string, hosts codehost.Hosts) error {
 			bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
 		} else if h, err := hosts.Get(hn); err != nil {
 			bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
-		} else if !checked[hn] {
-			checked[hn] = true
-			if err := h.Check(); err != nil {
-				hostBad = append(hostBad, fmt.Sprintf("%s: %v", hn, err))
+		} else {
+			if _, checked := usable[hn]; !checked {
+				err := h.Check()
+				usable[hn] = err == nil
+				if err != nil {
+					hostBad = append(hostBad, fmt.Sprintf("%s: %v", hn, err))
+				}
+			}
+			if rc, ok := h.(codehost.RepoChecker); ok && usable[hn] {
+				if err := rc.CheckRepo(rd); err != nil {
+					bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
+				}
 			}
 		}
 		if _, err := git.Run(rd, "rev-parse", "--verify", "-q", "origin/"+cfg.BaseBranch); err != nil {

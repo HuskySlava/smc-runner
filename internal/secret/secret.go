@@ -7,11 +7,14 @@ import (
 	"strings"
 )
 
-// JiraToken is the env var with the Jira API token.
-const JiraToken = "SMC_JIRA_TOKEN"
+// Env vars with API tokens.
+const (
+	JiraToken      = "SMC_JIRA_TOKEN"
+	BitbucketToken = "SMC_BITBUCKET_TOKEN"
+)
 
 // names is the only list of secret env vars; add new tokens here.
-var names = []string{JiraToken}
+var names = []string{JiraToken, BitbucketToken}
 
 // Is reports whether the env var called name holds a secret.
 func Is(name string) bool { return slices.Contains(names, name) }

@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+
+	"smc-runner/internal/secret"
 )
 
 // Worktrees of one repo share its .git: fetch, worktree add/remove and push
@@ -37,6 +39,8 @@ func lockRepo(dir string) (unlock func(), err error) {
 func Run(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	// Git hooks are repo code: keep smc's tokens from them.
+	cmd.Env = secret.Strip(cmd.Environ())
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
