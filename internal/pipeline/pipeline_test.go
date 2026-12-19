@@ -274,6 +274,30 @@ func TestChecksFailThenFix(t *testing.T) {
 	}
 }
 
+// A cancelled task (or smc shutting down) stops a running check at once, with
+// what it started, and it is not taken for a failed check.
+func TestCancelStopsChecks(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "survived")
+	v := newEnv(t, nil)
+	v.e.Proj.Repos["app"] = config.Repo{Host: "github", Checks: []string{"sh -c 'sleep 3; touch " + marker + "' & wait"}}
+	v.e.Proj.Approvals.Plan = "auto"
+	ctx, cancel := context.WithCancel(context.Background())
+	v.fc.byStep["code_review"] = func(claude.Step, int) *claude.Result { t.Error("the review ran"); return approve() }
+	time.AfterFunc(500*time.Millisecond, cancel)
+	start := time.Now()
+	s, err := v.e.Advance(ctx, v.t)
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 2500*time.Millisecond {
+		t.Fatalf("err %v after %s", err, time.Since(start))
+	}
+	if s.State != state.Checks || s.CodeRounds != 0 || v.host.created != 0 {
+		t.Fatalf("state %s, fix rounds %d, %d PRs", s.State, s.CodeRounds, v.host.created)
+	}
+	time.Sleep(3 * time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the check's child process went on after the cancel")
+	}
+}
+
 func TestChecksDontGetSecrets(t *testing.T) {
 	v := newEnv(t, nil)
 	t.Setenv(secret.JiraToken, "tok-should-not-leak")
@@ -282,7 +306,7 @@ func TestChecksDontGetSecrets(t *testing.T) {
 	var said strings.Builder
 	v.e.Out, v.e.Now = &said, time.Now
 	dir := t.TempDir()
-	out, err := v.e.runCheck("SA-1", dir, "env")
+	out, err := v.e.runCheck(context.Background(), "SA-1", dir, "env")
 	if err != nil {
 		t.Fatal(err)
 	}

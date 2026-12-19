@@ -255,7 +255,7 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	case state.Coding:
 		return false, e.code(ctx, t, s)
 	case state.Checks:
-		return false, e.checks(t, s)
+		return false, e.checks(ctx, t, s)
 	case state.CodeReview:
 		return false, e.codeReview(ctx, t, s)
 	case state.CodeApproval:
@@ -568,12 +568,16 @@ func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 }
 
 // runChecks runs the repo's checks. On a failure it sends the task back to
-// coding with the output (or to me past the cap) and returns false.
-func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
+// coding with the output (or to me past the cap) and returns false. If ctx
+// ends, it changes nothing and returns ctx's error.
+func (e *Engine) runChecks(ctx context.Context, t *task.Task, s *state.Task) (bool, error) {
 	for _, c := range e.Proj.Repos[t.Repo].Checks {
-		out, err := e.runCheck(t.ID, s.Worktree, c)
+		out, err := e.runCheck(ctx, t.ID, s.Worktree, c)
 		if err == nil {
 			continue
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
 		}
 		s.CodeRounds++
 		s.Feedback = fmt.Sprintf("Check failed: `%s`\n\n```\n%s\n```", c, tailLines(out, 150))
@@ -588,8 +592,8 @@ func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
 	return true, nil
 }
 
-func (e *Engine) checks(t *task.Task, s *state.Task) error {
-	if ok, err := e.runChecks(t, s); !ok || err != nil {
+func (e *Engine) checks(ctx context.Context, t *task.Task, s *state.Task) error {
+	if ok, err := e.runChecks(ctx, t, s); !ok || err != nil {
 		return err
 	}
 	if err := git.Push(s.Worktree, s.Branch); err != nil {
@@ -742,7 +746,10 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 		if err := git.Push(s.Worktree, s.Branch); err != nil {
 			return stuck("push: %v", err)
 		}
-		ok, err := e.runChecks(t, s)
+		ok, err := e.runChecks(ctx, t, s)
+		if ctx.Err() != nil {
+			return ctx.Err() // still owed
+		}
 		s.CatchUpChecks = false // on a failure the full loop checks it again
 		if !ok || err != nil {
 			return err // back to coding (or to me) with the failure
