@@ -46,6 +46,9 @@ func (f *fakeClaude) Run(_ context.Context, st claude.Step) (*claude.Result, err
 	if r.Subtype == "" {
 		r.Subtype = "success"
 	}
+	if r.KilledForOverage { // as the real runner does
+		return r, errors.New("stopped: run started using usage credits")
+	}
 	return r, nil
 }
 
@@ -348,6 +351,37 @@ func TestHumanCodeDeclineUsesPRComments(t *testing.T) {
 	}
 	if v.host.created != 1 || v.host.readied != 1 {
 		t.Fatalf("PR should be reused and readied once: %+v", v.host)
+	}
+}
+
+// A run stopped for using credits waits for the limit's reset and goes on. If
+// the reset isn't known, the task comes to me instead of trying again.
+func TestOverageWaitsForReset(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		v := newEnv(t, nil)
+		var slept []time.Duration
+		v.e.Sleep = func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }
+		v.fc.byStep["plan"] = func(_ claude.Step, n int) *claude.Result {
+			if n > 1 {
+				return &claude.Result{Text: "## Goal\nDo it"}
+			}
+			rl := &claude.RateLimitInfo{IsUsingOverage: true}
+			if known {
+				rl.ResetsAt = time.Now().Add(time.Hour).Unix()
+			}
+			return &claude.Result{KilledForOverage: true, RateLimit: rl}
+		}
+		if !known {
+			s := v.advance(t, state.NeedsMe)
+			if !strings.Contains(s.Reason, "usage credits") || len(slept) != 0 || v.fc.count["plan"] != 1 {
+				t.Fatalf("reset unknown: %q, slept %v, %v", s.Reason, slept, v.fc.count)
+			}
+			continue
+		}
+		v.advance(t, state.PlanApproval)
+		if v.fc.count["plan"] != 2 || len(slept) != 1 || slept[0] < 59*time.Minute || slept[0] > 62*time.Minute {
+			t.Fatalf("reset known: plans %d, slept %v", v.fc.count["plan"], slept)
+		}
 	}
 }
 

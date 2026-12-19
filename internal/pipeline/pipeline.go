@@ -995,13 +995,23 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 				CostUSD: res.CostUSD, Turns: res.NumTurns, InputTokens: res.Usage.InputTokens,
 				OutputTokens: res.Usage.OutputTokens, DurationMS: res.DurationMS, LogPath: st.LogPath, StartedAt: start,
 			})
-			if hit, at := res.LimitHit(); hit {
+			hit, at := res.LimitHit()
+			what := "limit hit"
+			if res.KilledForOverage && res.RateLimit != nil {
+				// Credits start where the limit ends: wait for the reset like the
+				// others do, if it is known. Else the task comes to me (below):
+				// trying again blindly could spend credits each time.
+				if reset := time.Unix(res.RateLimit.ResetsAt, 0); reset.After(e.Now()) {
+					hit, at, what = true, reset, "stopped before using usage credits"
+				}
+			}
+			if hit {
 				if at.IsZero() || at.Before(e.Now()) {
 					at = e.Now().Add(15 * time.Minute)
 				}
-				e.say("%s: usage limit hit; waiting until %s", id, at.Format("Jan 2 15:04"))
-				e.Store.Event(id, "usage", "limit hit; waiting until "+at.Format(time.RFC3339))
-				if err := e.pause(ctx, id, at, "limit hit"); err != nil {
+				e.say("%s: usage %s; waiting until %s", id, what, at.Format("Jan 2 15:04"))
+				e.Store.Event(id, "usage", what+"; waiting until "+at.Format(time.RFC3339))
+				if err := e.pause(ctx, id, at, what); err != nil {
 					return nil, err
 				}
 				continue
