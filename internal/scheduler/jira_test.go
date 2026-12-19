@@ -25,6 +25,46 @@ type fakeJira struct {
 	errs   map[string]error
 	reads  map[string]int
 	block  chan struct{} // if set, reads wait for it to close
+
+	allowed []string // where the issue can move
+	tries   []string // moves asked for
+	moves   []string // moves made
+}
+
+// boardStatuses maps each status of the fake board to its category.
+var boardStatuses = map[string]string{
+	"To Do": "new", "In Progress": "indeterminate", "Doing": "indeterminate",
+	"In Review": "indeterminate", "QA": "indeterminate", "Done": "done",
+}
+
+func (f *fakeJira) Transitions(_ context.Context, key string) ([]jira.Transition, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.errs[key]; err != nil {
+		return nil, err
+	}
+	var out []jira.Transition
+	for _, s := range f.allowed {
+		out = append(out, jira.Transition{Name: s, To: jira.Status{Name: s, Category: boardStatuses[s]}})
+	}
+	return out, nil
+}
+
+func (f *fakeJira) Move(_ context.Context, key, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tries = append(f.tries, status)
+	if err := f.errs[key]; err != nil {
+		return err
+	}
+	for _, s := range f.allowed {
+		if strings.EqualFold(s, status) {
+			f.status = s
+			f.moves = append(f.moves, s)
+			return nil
+		}
+	}
+	return fmt.Errorf("jira %s can't move to %q; it can move to: %s", key, status, strings.Join(f.allowed, ", "))
 }
 
 func (f *fakeJira) Issue(ctx context.Context, key string) (*jira.Issue, error) {
@@ -45,7 +85,7 @@ func (f *fakeJira) Issue(ctx context.Context, key string) (*jira.Issue, error) {
 		return nil, err
 	}
 	return &jira.Issue{Key: key, Summary: "Issue " + key, Description: f.desc,
-		Status: jira.Status{Name: f.status}, URL: "https://jira.example/browse/" + key}, nil
+		Status: jira.Status{Name: f.status, Category: boardStatuses[f.status]}, URL: "https://jira.example/browse/" + key}, nil
 }
 
 func (f *fakeJira) change(fn func()) {
@@ -96,6 +136,7 @@ type jiraEnv struct {
 	fc   *fakeClaude
 	fj   *fakeJira
 	clk  *fakeClock
+	sh   Shared
 }
 
 // newJiraProject has task J linked to CT-1, plus the given plain tasks.
@@ -103,15 +144,17 @@ func newJiraProject(t *testing.T, tasks map[string]string) *jiraEnv {
 	t.Helper()
 	proj, fc, sh := newProject(t, "manual", tasks)
 	writeJiraTask(t, proj, "J", "CT-1")
-	fj := &fakeJira{desc: "Old text.", status: "To Do", errs: map[string]error{}, reads: map[string]int{}}
+	fj := &fakeJira{desc: "Old text.", status: "To Do", errs: map[string]error{}, reads: map[string]int{},
+		allowed: []string{"To Do", "In Progress", "Doing", "In Review", "QA", "Done"}}
 	clk := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
 	sh.Jira, sh.JiraURL, sh.Now = fj, "https://jira.example", clk.now
 	p, err := Open(proj, sh)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.Close() })
-	return &jiraEnv{p: p, proj: proj, fc: fc, fj: fj, clk: clk}
+	v := &jiraEnv{p: p, proj: proj, fc: fc, fj: fj, clk: clk, sh: sh}
+	t.Cleanup(func() { v.p.Close() })
+	return v
 }
 
 // recheck lets the next check of the issue come due and be acted on.

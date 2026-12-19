@@ -28,6 +28,13 @@ const (
 	Cancelled    = "cancelled"
 )
 
+// Milestones that move the linked Jira issue, in order.
+const (
+	StageCoding = 1 // coding started
+	StageReview = 2 // the AI approved the PR
+	StageMerged = 3
+)
+
 // Task is the runtime state of one task. Stored as JSON, so fields can be
 // added without migrations.
 type Task struct {
@@ -66,6 +73,40 @@ type Task struct {
 	PRNumber int       `json:"pr_number,omitempty"`
 	PRURL    string    `json:"pr_url,omitempty"`
 	ReadyAt  time.Time `json:"ready_at,omitzero"` // PR marked ready; my comments after this are feedback
+
+	Stage    int `json:"stage,omitempty"`     // furthest milestone reached; never goes back
+	OldStage int `json:"old_stage,omitempty"` // milestones up to this one were passed before smc saved them
+}
+
+// Reach records a milestone.
+func (t *Task) Reach(stage int) {
+	if t.Stage == 0 {
+		t.OldStage = stage - 1
+	}
+	t.Stage = max(t.Stage, stage)
+}
+
+// Triggers reports whether the task's milestone may move its Jira issue. Those
+// passed before smc saved them may not.
+func (t *Task) Triggers(stage int) bool { return t.Stage >= stage && stage > t.OldStage }
+
+// Got reports whether the task got as far as the milestone, also if that was
+// before smc saved them.
+func (t *Task) Got(stage int) bool {
+	st := t.State
+	if st == NeedsMe {
+		st = t.StuckFrom
+	}
+	n := t.Stage
+	switch st {
+	case Coding, Checks, CodeReview:
+		n = max(n, StageCoding)
+	case CodeApproval, Merging:
+		n = max(n, StageReview)
+	case Done:
+		n = max(n, StageMerged)
+	}
+	return n >= stage
 }
 
 // PlanIsApproved is true once I (or auto) approved the plan, including when
@@ -100,6 +141,12 @@ type JiraCheck struct {
 	Issue     *JiraIssue `json:"issue,omitempty"` // last good read of Key
 	Err       string     `json:"err,omitempty"`   // why the latest read failed
 	Temporary bool       `json:"temporary,omitempty"`
+}
+
+// JiraMove is how far a task's move of its Jira issue at one milestone got.
+type JiraMove struct {
+	From string // the issue's status before the latest try; empty = not tried
+	Done bool   // moved, refused or not needed: never try again
 }
 
 // Run is one AI step run, for logs and reports.
@@ -158,6 +205,8 @@ CREATE TABLE IF NOT EXISTS decisions (task_id TEXT, gate TEXT, approve INTEGER, 
 	PRIMARY KEY (task_id, gate));
 CREATE TABLE IF NOT EXISTS jira_checks (task_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
 	reset_at INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jira_moves (task_id TEXT, stage INTEGER, from_status TEXT NOT NULL DEFAULT '',
+	done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, stage));
 CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY, task_id TEXT, why TEXT, started_at TEXT, ended_at TEXT);
 CREATE TABLE IF NOT EXISTS processes (id INTEGER PRIMARY KEY, started_at TEXT, seen_at TEXT);
 `
@@ -355,6 +404,80 @@ func (s *Store) ResetJiraCheck(taskID string, now time.Time) error {
 	_, err := s.db.Exec(`UPDATE jira_checks SET at = 0, reset_at = ?, data = json_remove(data, '$.err', '$.temporary')
 		WHERE task_id = ?`, now.UnixNano(), taskID)
 	return err
+}
+
+// JiraMoves returns every saved move, by task id and stage. They are stored
+// apart from Task, which a running step overwrites as a whole.
+func (s *Store) JiraMoves() (map[string]map[int]JiraMove, error) {
+	rows, err := s.db.Query(`SELECT task_id, stage, from_status, done FROM jira_moves`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[int]JiraMove{}
+	for rows.Next() {
+		var id string
+		var stage int
+		var m JiraMove
+		if err := rows.Scan(&id, &stage, &m.From, &m.Done); err != nil {
+			return nil, err
+		}
+		if out[id] == nil {
+			out[id] = map[int]JiraMove{}
+		}
+		out[id][stage] = m
+	}
+	return out, rows.Err()
+}
+
+// TryJiraMove records that the tasks' issue is about to be moved out of the
+// status from. It leaves finished moves alone.
+func (s *Store) TryJiraMove(ids []string, stage int, from string) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if _, err := tx.Exec(`INSERT INTO jira_moves (task_id, stage, from_status) VALUES (?,?,?)
+				ON CONFLICT(task_id, stage) DO UPDATE SET from_status = excluded.from_status WHERE done = 0`,
+				id, stage, from); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// FinishJiraMove marks the move as done for good, with an event on each task
+// unless event is empty.
+func (s *Store) FinishJiraMove(ids []string, stage int, event string) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		for _, id := range ids {
+			res, err := tx.Exec(`INSERT INTO jira_moves (task_id, stage, done) VALUES (?,?,1)
+				ON CONFLICT(task_id, stage) DO UPDATE SET done = 1 WHERE done = 0`, id, stage)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n == 0 || event == "" {
+				continue
+			}
+			if _, err := tx.Exec(`INSERT INTO events (task_id, at, kind, detail) VALUES (?,?,'jira',?)`, id, now(), event); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) inTx(f func(*sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // does nothing after the commit
+	if err := f(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // StartWait records that a task started waiting and returns the wait's id.

@@ -187,20 +187,40 @@ func hosts(g *config.Global) codehost.Hosts {
 	}
 }
 
-// jiraReader reads issues with the jira: settings as they are now, so a fix in
-// the global config works without a restart.
-type jiraReader struct{ cfgPath string }
+// jiraClient uses the jira: settings as they are now, so a fix in the global
+// config works without a restart.
+type jiraClient struct{ cfgPath string }
 
-func (r jiraReader) Issue(ctx context.Context, key string) (*jira.Issue, error) {
-	g, err := config.LoadGlobal(r.cfgPath)
+func (j jiraClient) cloud() (*jira.Cloud, error) {
+	g, err := config.LoadGlobal(j.cfgPath)
 	if err != nil {
 		return nil, err
 	}
-	c, err := jira.New(g.Jira.URL, g.Jira.Email)
+	return jira.New(g.Jira.URL, g.Jira.Email)
+}
+
+func (j jiraClient) Issue(ctx context.Context, key string) (*jira.Issue, error) {
+	c, err := j.cloud()
 	if err != nil {
 		return nil, err
 	}
 	return c.Issue(ctx, key)
+}
+
+func (j jiraClient) Transitions(ctx context.Context, key string) ([]jira.Transition, error) {
+	c, err := j.cloud()
+	if err != nil {
+		return nil, err
+	}
+	return c.Transitions(ctx, key)
+}
+
+func (j jiraClient) Move(ctx context.Context, key, status string) error {
+	c, err := j.cloud()
+	if err != nil {
+		return err
+	}
+	return c.Move(ctx, key, status)
 }
 
 // shared builds the engine settings every project shares.
@@ -208,7 +228,7 @@ func shared(g *config.Global, cfgPath string, out io.Writer) scheduler.Shared {
 	return scheduler.Shared{
 		Claude:  claude.Runner{Bin: g.Claude.Bin, Env: g.Claude.Env},
 		Hosts:   hosts(g),
-		Jira:    jiraReader{cfgPath},
+		Jira:    jiraClient{cfgPath},
 		JiraURL: strings.TrimRight(strings.TrimSpace(g.Jira.URL), "/"),
 		Usage:   &pipeline.Usage{PauseAt: g.Limits.UsagePauseAt},
 		Slots:   []pipeline.Limiter{pipeline.NewLimiter(g.Limits.MaxParallel)},
@@ -236,6 +256,7 @@ func run(cfgPath, dir, id string) error {
 	e := sp.Engine
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	defer moveJira(ctx, sp)()
 
 	told := ""
 	for {
@@ -297,6 +318,33 @@ func run(cfgPath, dir, id string) error {
 			case <-time.After(3 * time.Second):
 			}
 		}
+	}
+}
+
+// moveJira keeps moving linked Jira issues in the background, until stop. Then
+// it tries once more, so the move after the merge isn't missed.
+func moveJira(ctx context.Context, sp *scheduler.Project) (stop func()) {
+	bg, cancel := context.WithCancel(ctx)
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		for bg.Err() == nil {
+			sp.MoveJira(bg, false)
+			select {
+			case <-bg.Done():
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-gone
+		if ctx.Err() != nil {
+			return
+		}
+		last, done := context.WithTimeout(ctx, 30*time.Second)
+		defer done()
+		sp.MoveJira(last, true)
 	}
 }
 
@@ -589,7 +637,7 @@ func jiraAdd(cfgPath string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("%w\nusage: smc jira add <KEY> [-repo name] [-project dir]", err)
 	}
-	path, err := addJiraTask(context.Background(), jiraReader{a.cfgPath}, a.dir, a.key, a.repo)
+	path, err := addJiraTask(context.Background(), jiraClient{a.cfgPath}, a.dir, a.key, a.repo)
 	if err != nil {
 		return err
 	}
@@ -720,6 +768,12 @@ approvals:
 retries:
   plan_review: 3
   code_fix: 3
+
+# Where a task's linked Jira issue goes as the task moves; "off" = don't move.
+# jira:
+#   start_status: In Progress   # when coding starts
+#   review_status: In Review    # when the PR is ready for your review
+#   merged_status: "off"        # after the merge
 
 # Per-step overrides (model, prompt, max_turns, max_budget_usd, allowed_tools).
 # steps:

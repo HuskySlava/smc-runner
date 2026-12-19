@@ -76,6 +76,10 @@ retries:
   plan_review: 3                        # AI plan-review rounds before it comes to the human
   code_fix: 3                           # check/review fix rounds before it comes to the human
 max_parallel: 0                         # 0 = only the global limit
+jira:                                   # optional: where a task's linked Jira issue goes; "off" = don't move
+  start_status: In Progress             # when coding starts
+  review_status: In Review              # when the AI review approved the PR
+  merged_status: "off"                  # after the merge
 # steps:                                # optional, per step: plan, plan_review, code, code_review, commit_message
 #   code:
 #     model: opus                       # default opus; commit_message defaults to haiku
@@ -84,6 +88,15 @@ max_parallel: 0                         # 0 = only the global limit
 #     allowed_tools: ["Bash(make *)"]   # extra tools on top of the step's built-in set
 #     prompt: code.md                   # file in .smc/prompts/
 ```
+
+### Jira statuses
+
+Only for tasks with a `jira` link. The `jira:` values above are the defaults. Ask the human for their board's status names (case doesn't matter; `smc jira <KEY>` shows where an issue can move now), or use `"off"`. Tell them that **the token acts as them, so the moves show up in Jira under their name**.
+
+- Each move happens once per task and never moves an issue back. Fix rounds, declines, retries and restarts don't repeat it.
+- Several tasks on one issue: it moves to the start status with the first task, and to the review and merged statuses only when all of them got there. Cancelled tasks don't count.
+- If the board refuses a move, the task page shows a warning with the allowed statuses and smc doesn't try again. If Jira is down, smc tries again later. Neither stops the task.
+- `project.yaml` is read at start: restart smc after changing it.
 
 ## Task files
 
@@ -105,7 +118,7 @@ Done when: a test shows the 6th attempt within a minute gets 429.
 - `title`: the main topic, 1–3 words (it becomes `{title}` in the commit).
 - `repo`: one key from `repos:` in project.yaml.
 - `depends_on`: ids that must merge first. Use `[]` or leave it out for none. No cycles.
-- `jira`: optional Jira issue key, like `CT-12`. The AI then also gets the issue's title and description; where they disagree with this file, this file wins. Needs the `jira:` block in the global config and `SMC_JIRA_TOKEN` (see the README).
+- `jira`: optional Jira issue key, like `CT-12`. The AI then also gets the issue's title and description; where they disagree with this file, this file wins. The issue also moves as the task moves (see "Jira statuses"). Needs the `jira:` block in the global config and `SMC_JIRA_TOKEN` (see the README).
 - Body: what to build and how to tell it's done. It can be empty only if the task has a `jira` link. The planning AI reads only this, the linked issue, the code, and its blockers' plans, so be specific.
 
 To create a task file from a Jira issue, run `smc jira add <KEY> --repo <name>` in this folder (`--repo` is optional with one repo; `--project <dir>` picks another folder). It writes `.smc/tasks/<KEY>.md` with the issue's title, `depends_on: []` and an empty body. Then shorten the title and fill in `depends_on`.

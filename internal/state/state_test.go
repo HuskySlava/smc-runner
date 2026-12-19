@@ -103,6 +103,81 @@ func TestJiraChecks(t *testing.T) {
 	want(reset.Add(time.Second), "three", "down")
 }
 
+func TestStages(t *testing.T) {
+	tk := &Task{State: Planning}
+	if tk.Got(StageCoding) || tk.Triggers(StageCoding) {
+		t.Fatal("planning is not a milestone")
+	}
+	tk.Reach(StageCoding)
+	tk.Reach(StageReview)
+	tk.Reach(StageCoding) // never goes back
+	tk.State = Coding     // sent back for fixes
+	if !tk.Got(StageReview) || tk.Got(StageMerged) || !tk.Triggers(StageCoding) || !tk.Triggers(StageReview) || tk.Triggers(StageMerged) {
+		t.Fatalf("got %+v", tk)
+	}
+
+	// From before milestones were saved: the state tells, but triggers nothing.
+	for _, c := range []struct {
+		state, stuckFrom string
+		stage            int
+	}{
+		{New, "", 0}, {PlanApproved, "", 0}, {Coding, "", 1}, {Checks, "", 1}, {CodeReview, "", 1},
+		{CodeApproval, "", 2}, {Merging, "", 2}, {Done, "", 3},
+		{NeedsMe, Planning, 0}, {NeedsMe, Coding, 1}, {NeedsMe, Merging, 2},
+	} {
+		tk := &Task{State: c.state, StuckFrom: c.stuckFrom}
+		for stage := StageCoding; stage <= StageMerged; stage++ {
+			if tk.Got(stage) != (stage <= c.stage) || tk.Triggers(stage) {
+				t.Errorf("%s from %q: wrong at stage %d", c.state, c.stuckFrom, stage)
+			}
+		}
+	}
+	old := &Task{State: Merging}
+	old.Reach(StageMerged)
+	if old.Triggers(StageCoding) || old.Triggers(StageReview) || !old.Triggers(StageMerged) {
+		t.Fatalf("only the merge is new: %+v", old)
+	}
+}
+
+func TestJiraMoves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	both := []string{"A", "B"}
+	check(s.TryJiraMove([]string{"A"}, StageCoding, "Backlog"))
+	check(s.TryJiraMove(both, StageCoding, "To Do"))
+	check(s.TryJiraMove([]string{"A"}, StageReview, "In Progress"))
+	check(s.FinishJiraMove(both, StageCoding, "moved"))
+	check(s.FinishJiraMove(both, StageCoding, "again"))
+	check(s.TryJiraMove(both, StageCoding, "Other"))
+	check(s.FinishJiraMove([]string{"B"}, StageMerged, ""))
+	s.Close()
+
+	s, err = Open(path)
+	check(err)
+	defer s.Close()
+	m, err := s.JiraMoves()
+	check(err)
+	if len(m) != 2 || len(m["A"]) != 2 || len(m["B"]) != 2 ||
+		m["A"][StageCoding] != (JiraMove{From: "To Do", Done: true}) || m["B"][StageCoding] != (JiraMove{From: "To Do", Done: true}) ||
+		m["A"][StageReview] != (JiraMove{From: "In Progress"}) || m["B"][StageMerged] != (JiraMove{Done: true}) {
+		t.Fatalf("got %+v", m)
+	}
+	for _, id := range both {
+		if ev, _ := s.AllEvents(id); len(ev) != 1 || ev[0].Kind != "jira" || ev[0].Detail != "moved" {
+			t.Fatalf("%s: events %+v", id, ev)
+		}
+	}
+}
+
 func TestRunsAndEvents(t *testing.T) {
 	s := open(t)
 	start := time.Now().Truncate(time.Second)
