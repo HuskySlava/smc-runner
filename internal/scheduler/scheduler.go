@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
-	"smc-runner/internal/github"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/state"
 	"smc-runner/internal/task"
@@ -70,7 +70,7 @@ type Snapshot struct {
 // Shared is what every project's engine shares.
 type Shared struct {
 	Claude pipeline.Claude
-	Host   github.Host
+	Hosts  codehost.Hosts
 	Usage  *pipeline.Usage
 	Slots  []pipeline.Limiter // global limit(s)
 	Out    io.Writer          // progress lines, prefixed with the project name
@@ -98,7 +98,7 @@ func Open(dir string, sh Shared) (*Project, error) {
 		wake:    make(chan struct{}, 1),
 	}
 	e := &pipeline.Engine{
-		Proj: cfg, Store: st, Claude: sh.Claude, Host: sh.Host, Usage: sh.Usage,
+		Proj: cfg, Store: st, Claude: sh.Claude, Hosts: sh.Hosts, Usage: sh.Usage,
 		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep,
 	}
 	if cfg.MaxParallel > 0 {
