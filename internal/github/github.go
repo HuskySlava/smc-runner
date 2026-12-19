@@ -18,6 +18,7 @@ const Marker = "<!-- smc-runner -->"
 
 // Comment is a PR comment from me.
 type Comment struct {
+	Author    string    `json:"author"`
 	Body      string    `json:"body"`
 	Path      string    `json:"path"` // set for inline review comments
 	Line      int       `json:"line"`
@@ -104,15 +105,22 @@ func (g GH) MarkReady(dir string, number int) error {
 	return err
 }
 
-// HumanComments returns comments, inline review comments and review bodies
-// created after since, minus the tool's own.
+// HumanComments returns my comments, inline review comments and review bodies
+// created after since, minus the tool's own. Other people's are ignored.
 func (g GH) HumanComments(dir string, number int, since time.Time) ([]Comment, error) {
+	me, err := g.run(dir, "", "api", "user", "--jq", ".login")
+	if err != nil {
+		return nil, err
+	}
+	if me = strings.TrimSpace(me); me == "" {
+		return nil, fmt.Errorf("gh did not say who is logged in")
+	}
 	n := strconv.Itoa(number)
 	var all []Comment
 	for _, q := range []struct{ path, jq string }{
-		{"repos/{owner}/{repo}/issues/" + n + "/comments", `.[] | {body, created_at, html_url}`},
-		{"repos/{owner}/{repo}/pulls/" + n + "/comments", `.[] | {body, path, line, created_at, html_url}`},
-		{"repos/{owner}/{repo}/pulls/" + n + "/reviews", `.[] | select(.body != "") | {body, created_at: .submitted_at, html_url}`},
+		{"repos/{owner}/{repo}/issues/" + n + "/comments", `.[] | {author: .user.login, body, created_at, html_url}`},
+		{"repos/{owner}/{repo}/pulls/" + n + "/comments", `.[] | {author: .user.login, body, path, line, created_at, html_url}`},
+		{"repos/{owner}/{repo}/pulls/" + n + "/reviews", `.[] | select(.body != "") | {author: .user.login, body, created_at: .submitted_at, html_url}`},
 	} {
 		out, err := g.run(dir, "", "api", "--paginate", q.path, "--jq", q.jq)
 		if err != nil {
@@ -124,7 +132,7 @@ func (g GH) HumanComments(dir string, number int, since time.Time) ([]Comment, e
 		}
 		all = append(all, cs...)
 	}
-	return filterHuman(all, since), nil
+	return filterHuman(all, me, since), nil
 }
 
 func (g GH) Mergeable(dir string, number int) (bool, string, error) {
@@ -180,10 +188,12 @@ func parseComments(jsonLines string) ([]Comment, error) {
 	return out, sc.Err()
 }
 
-func filterHuman(cs []Comment, since time.Time) []Comment {
+// filterHuman keeps only my own comments. They reach the coding AI as orders
+// from the task's owner, and on a public repo anyone can comment.
+func filterHuman(cs []Comment, me string, since time.Time) []Comment {
 	var out []Comment
 	for _, c := range cs {
-		if strings.Contains(c.Body, Marker) || !c.CreatedAt.After(since) {
+		if !strings.EqualFold(c.Author, me) || strings.Contains(c.Body, Marker) || !c.CreatedAt.After(since) {
 			continue
 		}
 		out = append(out, c)

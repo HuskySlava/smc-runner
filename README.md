@@ -64,6 +64,8 @@ smc run <project>            # one project, in the terminal
 smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal approvals
 ```
 
+On a public repo, plans (in the PR description) and AI reviews (PR comments) are public too.
+
 On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports.
 
 When you decline, your note wins over the step's default rules and is read literally ("5 lines" means the whole plan is 5 lines). Every later step and AI review sees it. The task page keeps every plan version and what caused it; "Start from" loads an old version back into the editor.
@@ -78,4 +80,5 @@ Stop with Ctrl-C at any time. Running it again continues where it stopped.
 
 - Plan and review steps can only read. The coding step can edit only inside its task's worktree, and can run only the repo's check commands.
 - `ANTHROPIC_API_KEY` is never passed to Claude Code, so work is billed to your subscription. A run stops if it starts using usage credits.
+- Only PR comments from your own `gh` login reach the AI. Other people's are ignored, so strangers can't steer it on a public repo.
 - The page listens on localhost only, and its forms need a per-run token.
