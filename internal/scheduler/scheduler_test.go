@@ -373,6 +373,53 @@ func TestBlockerReplanMakesDependentStale(t *testing.T) {
 	}
 }
 
+// A dependent re-plans once the blocker's new plan is approved, not for every
+// version on the way there.
+func TestReplanWaitsForBlockerApproval(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": "", "B": "A"})
+	p, _ := Open(proj, sh)
+	defer p.Close()
+	settle(t, p)
+	approve(p, "A", state.PlanApproval)
+	settle(t, p) // A at code approval, B's plan waits for me
+
+	// A is planned again and waits for my approval, twice.
+	for range 2 {
+		a, _ := p.Store.Get("A")
+		a.State = state.PlanApproval
+		a.PlanVersion++
+		p.Store.Put(a)
+		settle(t, p)
+		settle(t, p)
+	}
+	b, _ := p.Store.Get("B")
+	if fc.count("B/plan") != 1 || b.State != state.Planning {
+		t.Fatalf("B must wait for A's approval: plans=%d state=%s", fc.count("B/plan"), b.State)
+	}
+	for _, v := range p.Snapshot().Tasks {
+		if v.Task.ID == "B" && !slices.Equal(v.HeldBy, []string{"A"}) {
+			t.Fatalf("B held by %v, want A", v.HeldBy)
+		}
+	}
+	stale := 0
+	ev, _ := p.Store.AllEvents("B")
+	for _, e := range ev {
+		if e.Kind == "stale" {
+			stale++
+		}
+	}
+	if stale != 1 {
+		t.Fatalf("%d stale events for B, want 1: %+v", stale, ev)
+	}
+
+	approve(p, "A", state.PlanApproval)
+	settle(t, p)
+	b, _ = p.Store.Get("B")
+	if fc.count("B/plan") != 2 || b.State != state.PlanApproval || b.BlockerPlans["A"] != 3 {
+		t.Fatalf("B should re-plan once A is approved: plans=%d state=%s from %v", fc.count("B/plan"), b.State, b.BlockerPlans)
+	}
+}
+
 func TestProblems(t *testing.T) {
 	proj, fc, sh := newProject(t, "auto", map[string]string{"A": "B", "B": "A", "C": "X"})
 	os.WriteFile(filepath.Join(config.SMCDir(proj), "tasks", "bad.md"), []byte("nope"), 0o644)

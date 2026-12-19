@@ -77,7 +77,7 @@
 {{if .Versions}}
 <section id="plans" data-live>
   <h2>Plan versions</h2>
-  {{if and (eq $v.State.State "planning") (not $v.JiraWait) (not $v.Paused)}}<p class="flash">Writing v{{add $v.State.PlanVersion 1}}…{{with $v.State.Feedback}} <span class="muted">{{trunc 200 .}}</span>{{end}}</p>{{end}}
+  {{if and (eq $v.State.State "planning") (not $v.JiraWait) (not $v.Paused) (not $v.HeldBy)}}<p class="flash">Writing v{{add $v.State.PlanVersion 1}}…{{with $v.State.Feedback}} <span class="muted">{{trunc 200 .}}</span>{{end}}</p>{{end}}
   {{range $i, $p := .Versions}}
   <details {{if and (eq $i 0) (not (isPlanGate $v))}}open{{end}}>
     <summary>v{{$p.N}} · {{$p.Lines}} lines · {{trunc 140 $p.Why}}</summary>

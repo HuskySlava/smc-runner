@@ -12,7 +12,7 @@ import (
 func heldBy(t *task.Task, states map[string]*state.Task) []string {
 	var passes func(*state.Task) bool
 	switch states[t.ID].State {
-	case state.New:
+	case state.New, state.Planning:
 		passes = (*state.Task).PlanIsApproved
 	case state.PlanApproved:
 		passes = func(b *state.Task) bool { return b.State == state.Done }

@@ -217,7 +217,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 }
 
 // step does one state's work and moves s on. waiting is true at a gate
-// with no decision yet, or while Jira is unreachable.
+// with no decision yet, while blockers hold it, or while Jira is unreachable.
 func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting bool, err error) {
 	switch s.State {
 	case state.New:
@@ -338,6 +338,11 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	// First of all: this is saved also when the step gets stuck or waits
 	// below, so Stale doesn't report the same change again.
 	s.TaskHash, s.BlockerPlans = t.Hash, e.blockerPlans(t)
+	// A re-plan waits like the first plan does: a blocker's plan that isn't
+	// approved yet may change again, and each change would re-plan this task.
+	if ok, err := e.blockers(t, (*state.Task).PlanIsApproved); err != nil || !ok {
+		return err == nil, err
+	}
 	fix := s.PlanSession != "" && s.Feedback != ""
 	if !fix {
 		if waiting, err := e.pinJira(ctx, t, s); waiting || err != nil {

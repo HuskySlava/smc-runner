@@ -466,7 +466,7 @@ func (p *Project) runnable(t *task.Task, s *state.Task, jc *state.JiraCheck) boo
 		}
 		ok, _ := p.Store.HasDecision(t.ID, s.State)
 		return ok
-	case state.New:
+	case state.New, state.Planning: // a re-plan waits for the blockers' plans too
 		return p.blockersPass(t, (*state.Task).PlanIsApproved)
 	case state.PlanApproved:
 		return p.blockersPass(t, func(b *state.Task) bool { return b.State == state.Done })
@@ -692,11 +692,11 @@ func (p *Project) Snapshot() Snapshot {
 // the pause.
 func (p *Project) couldGoOn(v *TaskView) bool {
 	switch st := v.State.State; st {
-	case state.Planning, state.PlanReview, state.Coding, state.Checks, state.CodeReview, state.Merging:
+	case state.PlanReview, state.Coding, state.Checks, state.CodeReview, state.Merging:
 		return true
 	case state.PlanApproval, state.CodeApproval:
 		return v.Decision || p.autoGate(st)
-	case state.PlanApproved:
+	case state.Planning, state.PlanApproved:
 		return len(v.HeldBy) == 0
 	}
 	return false
