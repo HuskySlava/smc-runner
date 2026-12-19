@@ -102,6 +102,31 @@ func TestLoadGlobalMissing(t *testing.T) {
 	}
 }
 
+func TestLoadGlobalUsagePause(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for yaml, want := range map[string]float64{
+		"limits: {max_parallel: 2}\n":     0.6, // not set
+		"limits: {usage_pause_at: 0}\n":   0,   // off: an explicit 0 is kept
+		"limits: {usage_pause_at: 0.8}\n": 0.8,
+		"limits: {usage_pause_at: 60}\n":  -1, // a percent by mistake
+		"limits: {usage_pause_at: -1}\n":  -1,
+	} {
+		if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		g, err := LoadGlobal(path)
+		if want < 0 {
+			if err == nil {
+				t.Errorf("%q: want an error", yaml)
+			}
+			continue
+		}
+		if err != nil || g.Limits.UsagePauseAt != want {
+			t.Errorf("%q: got %+v %v, want %v", yaml, g, err, want)
+		}
+	}
+}
+
 func TestLoadGlobalNotifications(t *testing.T) {
 	dir := t.TempDir()
 	if g, err := LoadGlobal(filepath.Join(dir, "nope.yaml")); err != nil || !g.Notifications.Enabled || g.Notifications.UsageStep != 5 {

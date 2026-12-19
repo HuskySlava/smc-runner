@@ -22,7 +22,7 @@ claude:
     CLAUDE_CONFIG_DIR: $HOME/.claude-personal   # which Claude account
 limits:
   max_parallel: 3      # AI steps at once, across all projects
-  usage_pause_at: 0.6  # pause new steps when the 5h or 7d window reaches 60%
+  usage_pause_at: 0.6  # pause new steps when the 5h or 7d window reaches 60%; 0 = only at the limit itself
 notifications:         # desktop notifications from `smc serve`
   enabled: true
   usage_step: 5        # percent; 0 = no usage notifications
