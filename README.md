@@ -154,6 +154,8 @@ While an AI step runs, the task's page shows what Claude is doing right now, one
 
 A project's page shows a gantt with one row per task, including its Jira and PR links. Left of the "now" line is what the task did, right of it what it is doing, whether it needs you, or what it waits for before it starts. Hover over a bar for its times, and zoom to the last 1h, 6h, 24h or everything. A grey band is time when smc wasn't running.
 
+A waiting task says why: "codes after CT-103" (its own plan is ready), "after CT-103" (not planned yet), "Claude limit, until 15:45" or "waiting for a free slot". "+2" means two more tasks hold it up. A task that is stuck or needs you says how many unfinished tasks wait for it, directly or through others: "stuck · blocks 2". Hover over a task, or reach it with Tab, to see arrows from the tasks it depends on and to the tasks that depend on it.
+
 When you decline, your note wins over the step's default rules and is read literally ("5 lines" means the whole plan is 5 lines). Every later step and AI review sees it. The task page keeps every plan version and what caused it; "Start from" loads an old version back into the editor.
 
 `project.yaml` sets the checks per repo, the commit format (`{id} - {title} - {summary}`), retry limits, the model per step, and `approvals: {plan: auto, code: auto}` to skip your gates.

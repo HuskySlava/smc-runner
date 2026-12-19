@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +44,10 @@ func TestGanttStates(t *testing.T) {
 		f(&v)
 		return v
 	}
-	blocked := func(v *scheduler.TaskView) { v.Blockers = []string{"X", "Y"} }
+	blocked := func(v *scheduler.TaskView) { v.Blockers, v.HeldBy = []string{"X", "Y"}, []string{"X", "Y"} }
+	waits := func(until time.Time) func(*scheduler.TaskView) {
+		return func(v *scheduler.TaskView) { v.Wait = &pipeline.Waiting{Until: until} }
+	}
 	cancelledBlocker := func(v *scheduler.TaskView) {
 		v.Blockers, v.NeedsMe, v.Note = []string{"X"}, true, "blocked by cancelled X"
 	}
@@ -81,9 +85,11 @@ func TestGanttStates(t *testing.T) {
 			phases: []pipeline.Phase{ph("you", 5, open, "plan")},
 			icon:   "run", live: ganttLive{Style: "run", Text: "auto-approving"}, note: "blocked by cancelled X"},
 		{name: "waits for a blocker", view: with(view("A", state.PlanApproved), blocked), phases: []pipeline.Phase{ph("wait", 5, open, "for X, Y to merge")},
-			icon: "wait", next: "codes after X, Y"},
+			icon: "wait", next: "codes after X +1"},
 		{name: "codes next", view: view("A", state.PlanApproved), icon: "wait", next: "codes next"},
-		{name: "not started", view: with(view("A", state.New), blocked), icon: "new", next: "after X, Y"},
+		{name: "not started", view: with(view("A", state.New), blocked), icon: "new", next: "after X +1"},
+		{name: "not started, blocker's plan approved", view: with(view("A", state.New), func(v *scheduler.TaskView) { v.Blockers = []string{"X"} }),
+			icon: "new", next: "starts next"},
 		{name: "starts next", view: view("A", state.New), icon: "new", next: "starts next"},
 		{name: "new, cancelled blocker", view: with(view("A", state.New), cancelledBlocker),
 			icon: "you", live: ganttLive{Style: "you", Text: "needs you"}, note: "blocked by cancelled X"},
@@ -95,9 +101,13 @@ func TestGanttStates(t *testing.T) {
 		{name: "can't be scheduled", view: with(view("A", state.New), func(v *scheduler.TaskView) {
 			v.Problem, v.Note, v.NeedsMe, v.State.Reason = "depends on unknown task X", "a note", true, "old"
 		}), icon: "bad", live: ganttLive{Style: "bad", Text: "can't schedule"}, reason: "depends on unknown task X · old", note: "a note"},
-		{name: "free slot", view: view("A", state.Coding), phases: []pipeline.Phase{ph("wait", 5, open, "for a free slot")},
+		{name: "free slot", view: with(view("A", state.Coding), waits(time.Time{})), phases: []pipeline.Phase{ph("wait", 5, open, "for a free slot")},
 			icon: "wait", live: ganttLive{Style: "muted", Text: "waiting for a free slot", Since: 5}},
-		{name: "usage limit", view: view("A", state.Coding), phases: []pipeline.Phase{ph("code", 1, 5, ""), ph("wait", 5, open, "Claude usage limit")},
+		{name: "usage limit", view: with(view("A", state.Coding), waits(at(1001))), phases: []pipeline.Phase{ph("wait", 5, open, "Claude usage limit")},
+			icon: "wait", live: ganttLive{Style: "muted", Text: waitText(with(view("A", state.Coding), waits(at(1001))), at(1000))}},
+		{name: "free slot, run from a terminal", view: view("A", state.Coding), phases: []pipeline.Phase{ph("wait", 5, open, "for a free slot")},
+			icon: "wait", live: ganttLive{Style: "muted", Text: "waiting for a free slot", Since: 5}},
+		{name: "usage limit, run from a terminal", view: view("A", state.Coding), phases: []pipeline.Phase{ph("code", 1, 5, ""), ph("wait", 5, open, "Claude usage limit")},
 			icon: "wait", live: ganttLive{Style: "muted", Text: "waiting: Claude usage limit", Since: 5}},
 		{name: "Jira", view: with(view("A", state.Planning), func(v *scheduler.TaskView) { v.JiraWait = true }), phases: []pipeline.Phase{ph("plan", 5, open, "")},
 			icon: "wait", live: ganttLive{Style: "muted", Text: "waiting for Jira", Since: 5}},
@@ -244,6 +254,21 @@ func TestGanttNextSteps(t *testing.T) {
 	}
 	if d.Tasks[2].ID != "A" || d.Tasks[5].ID != "C" {
 		t.Fatalf("order changed: %+v", d.Tasks)
+	}
+}
+
+func TestGanttDepsAndBlocks(t *testing.T) {
+	a := view("A", state.NeedsMe)
+	a.NeedsMe, a.Blocks = true, 3
+	b := view("B", state.Planning)
+	b.Task.DependsOn = []string{"A", "GONE", "A", "B"}
+	b.NeedsMe, b.Blocks = true, 2 // another blocker was cancelled, but it still plans
+	g := buildGantt("shop", []scheduler.TaskView{a, b}, scheduler.Timeline{}, false, false, at(1000)).Tasks
+	if g[0].Deps == nil || len(g[0].Deps) != 0 || g[0].Blocks != 3 {
+		t.Errorf("A: deps %#v, blocks %d", g[0].Deps, g[0].Blocks)
+	}
+	if !slices.Equal(g[1].Deps, []string{"A"}) || g[1].Blocks != 0 {
+		t.Errorf("B: deps %#v, blocks %d", g[1].Deps, g[1].Blocks)
 	}
 }
 

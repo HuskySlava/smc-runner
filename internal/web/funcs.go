@@ -123,6 +123,31 @@ var funcs = template.FuncMap{
 	"steps": func(s string) string { return strings.ReplaceAll(s, "_", " ") },
 }
 
+// waitText says what a task that can't go on waits for, or "".
+func waitText(v scheduler.TaskView, now time.Time) string {
+	if v.Wait != nil {
+		until := v.Wait.Until.Local()
+		switch {
+		case v.Wait.Until.IsZero():
+			return "waiting for a free slot"
+		case until.Format(time.DateOnly) == now.Local().Format(time.DateOnly):
+			return "Claude limit, until " + until.Format("15:04")
+		}
+		return "Claude limit, until " + until.Format("Jan 2 15:04")
+	}
+	if len(v.HeldBy) == 0 {
+		return ""
+	}
+	text := "after " + v.HeldBy[0]
+	if v.State.State == state.PlanApproved {
+		text = "codes " + text
+	}
+	if n := len(v.HeldBy) - 1; n > 0 {
+		text += fmt.Sprintf(" +%d", n)
+	}
+	return text
+}
+
 // trunc puts s on one line and cuts it to n characters.
 func trunc(n int, s string) string {
 	s = strings.Join(strings.Fields(s), " ")

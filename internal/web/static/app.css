@@ -160,6 +160,14 @@ details { margin: 6px 0; }
 .g .offband span { position: absolute; bottom: 4px; left: 0; right: 0; text-align: center; font-size: 11px; color: var(--muted); overflow: hidden; white-space: nowrap; }
 .g .now { position: absolute; top: 24px; bottom: 0; width: 2px; margin-left: -1px; background: var(--fg); z-index: 3; }
 .g .now b { position: absolute; top: -19px; left: 50%; transform: translateX(-50%); font-size: 11px; background: var(--fg); color: var(--bg); padding: 0 6px; border-radius: 4px; line-height: 17px; }
+/* The task under the pointer, the tasks linked to it and the rest. */
+.g-row.on, .g-row.linked { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.g .on .name { box-shadow: inset 3px 0 0 var(--accent); }
+.g .faded .name > *, .g .faded .track > * { opacity: .3; }
+@media (prefers-reduced-motion: no-preference) { .g .name > *, .g .track > * { transition: opacity .15s; } }
+.g .arrows { position: absolute; left: var(--left); top: 0; width: calc(100% - var(--left)); height: 100%; z-index: 3; pointer-events: none; color: var(--accent); }
+.g .arrows polyline { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.g .arrows polygon { fill: currentColor; }
 .g .upnext { position: absolute; top: 6px; right: 10px; font-size: 12px; color: var(--muted); }
 #tip { position: fixed; z-index: 20; pointer-events: none; background: var(--fg); color: var(--bg); font-size: 12px; border-radius: 6px; padding: 6px 10px; max-width: 280px; overflow-wrap: anywhere; display: none; }
 #tip b { display: block; }
