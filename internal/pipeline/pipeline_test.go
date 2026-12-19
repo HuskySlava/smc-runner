@@ -852,6 +852,45 @@ func TestCleanCatchUpKeepsApproval(t *testing.T) {
 	}
 }
 
+// smc can die after main was merged into the branch and before the checks ran:
+// the restart must not merge the PR without them.
+func TestCatchUpChecksSurviveRestart(t *testing.T) {
+	v := newEnv(t, []string{"test ! -f breaks.txt"})
+	v.e.Proj.Approvals.Plan = "auto"
+	v.advance(t, state.CodeApproval)
+	pushToMain(t, v, "breaks.txt", "x\n")
+
+	// I approved, and smc died where the catch-up had just merged main in.
+	s, _ := v.e.Store.Get(v.t.ID)
+	s.State = state.Merging
+	if err := v.e.catchUpForTest(s); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := v.e.Store.Get(v.t.ID)
+	if up, _ := git.IsAncestor(saved.Worktree, "main"); !up || !saved.CatchUpChecks {
+		t.Fatalf("after the crash: up to date %v, checks owed %v", up, saved.CatchUpChecks)
+	}
+
+	got := v.advance(t, state.NeedsMe)
+	if v.host.merged != 0 || !strings.HasPrefix(got.Reason, "checks failed") || got.CatchUpChecks {
+		t.Fatalf("merged %d times, reason %q, checks still owed %v", v.host.merged, got.Reason, got.CatchUpChecks)
+	}
+}
+
+// catchUpForTest does the part of a catch-up that is done when smc dies right
+// after merging main into the branch: the marker is saved, nothing else is.
+func (e *Engine) catchUpForTest(s *state.Task) error {
+	if err := git.Fetch(s.Worktree); err != nil {
+		return err
+	}
+	s.CatchUpChecks = true
+	if err := e.Store.Put(s); err != nil {
+		return err
+	}
+	_, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)
+	return err
+}
+
 func TestConflictResolvedNeedsApprovalAgain(t *testing.T) {
 	v := newEnv(t, nil)
 	v.e.Proj.Approvals.Plan = "auto"

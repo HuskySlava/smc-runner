@@ -722,6 +722,17 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	if !upToDate {
 		return e.catchUp(ctx, t, s)
 	}
+	if s.CatchUpChecks {
+		// Again after a restart: the push is safe to repeat.
+		if err := git.Push(s.Worktree, s.Branch); err != nil {
+			return stuck("push: %v", err)
+		}
+		ok, err := e.runChecks(t, s)
+		s.CatchUpChecks = false // on a failure the full loop checks it again
+		if !ok || err != nil {
+			return err // back to coding (or to me) with the failure
+		}
+	}
 	s.Feedback = "" // a hint about a conflict that is gone
 	if summary == "" {
 		if summary, err = e.commitSummary(ctx, t, s); err != nil {
@@ -802,27 +813,28 @@ func (e *Engine) cleanup(t *task.Task, s *state.Task) {
 }
 
 // catchUp merges the latest main into the task branch after another task
-// merged. Clean: push, re-run the checks, and keep my approval. Conflicts:
+// merged. Clean: the next pass pushes, re-runs the checks, and keeps my
+// approval. Conflicts:
 // the AI resolves them, up to retries.conflicts times since my last approval
 // or retry, then checks, AI review and my approval run again.
 func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error {
+	// Saved before the merge: once the branch is up to date nothing else tells
+	// that its checks didn't run yet, should smc stop or be paused before them.
+	s.CatchUpChecks = true
+	if err := e.Store.Put(s); err != nil {
+		return err
+	}
 	files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)
 	if err != nil {
+		s.CatchUpChecks = false
 		return stuck("merge %s into the branch: %v", e.Proj.BaseBranch, err)
 	}
 	if len(files) == 0 {
 		e.say("%s: %s moved on; merged it in cleanly", t.ID, e.Proj.BaseBranch)
 		s.Feedback = "" // a hint about a conflict that is gone
-		if err := git.Push(s.Worktree, s.Branch); err != nil {
-			return stuck("push: %v", err)
-		}
-		// Don't look at the pause here: after Resume the branch would be up to
-		// date and merge without these checks.
-		if ok, err := e.runChecks(t, s); !ok || err != nil {
-			return err // back to coding (or to me) with the failure
-		}
-		return nil // still Merging; the next pass merges
+		return nil      // still Merging; the next pass pushes, checks and merges
 	}
+	s.CatchUpChecks = false // the full loop below runs them
 
 	if s.ConflictTries >= e.Proj.Retries.Conflicts {
 		git.AbortMerge(s.Worktree)
