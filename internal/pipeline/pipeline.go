@@ -182,7 +182,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 		case errors.As(err, &st):
 			s.StuckFrom, s.State, s.Reason = s.State, state.NeedsMe, st.reason
 		case errors.Is(err, ErrPaused):
-			if err := e.Store.Put(s); err != nil {
+			if cancelled, err := e.save(s); err != nil || cancelled {
 				return s, err
 			}
 			return s, ErrPaused
@@ -195,7 +195,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 				s.NeedsMeAt = e.Now()
 			}
 		}
-		if err := e.Store.Put(s); err != nil {
+		if cancelled, err := e.save(s); err != nil || cancelled {
 			return s, err
 		}
 		if s.State != before {
@@ -214,6 +214,21 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 			return s, nil
 		}
 	}
+}
+
+// save stores s. If the task was cancelled meanwhile by another process (`smc
+// cancel` in a terminal while `smc serve` runs it), that wins: s becomes the
+// stored task and cancelled is true.
+func (e *Engine) save(s *state.Task) (cancelled bool, err error) {
+	cur, err := e.Store.Get(s.ID)
+	if err != nil {
+		return false, err
+	}
+	if cur.State == state.Cancelled {
+		*s = *cur
+		return true, nil
+	}
+	return false, e.Store.Put(s)
 }
 
 // step does one state's work and moves s on. waiting is true at a gate
@@ -821,7 +836,7 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 	// Saved before the merge: once the branch is up to date nothing else tells
 	// that its checks didn't run yet, should smc stop or be paused before them.
 	s.CatchUpChecks = true
-	if err := e.Store.Put(s); err != nil {
+	if cancelled, err := e.save(s); err != nil || cancelled {
 		return err
 	}
 	files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)

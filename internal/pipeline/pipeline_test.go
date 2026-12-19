@@ -242,6 +242,24 @@ func TestPlanReviewCapGoesToMe(t *testing.T) {
 	}
 }
 
+// `smc cancel` in a terminal, while another smc runs a step of the task.
+func TestCancelFromAnotherProcessWins(t *testing.T) {
+	v := newEnv(t, nil)
+	v.fc.byStep["plan"] = func(claude.Step, int) *claude.Result {
+		s, _ := v.e.Store.Get(v.t.ID)
+		s.State = state.Cancelled
+		if err := v.e.Store.Put(s); err != nil {
+			t.Error(err)
+		}
+		return &claude.Result{Text: "## Goal\nDo it"}
+	}
+	v.advance(t, state.Cancelled)
+	if s, _ := v.e.Store.Get(v.t.ID); s.State != state.Cancelled || v.fc.count["plan_review"] != 0 {
+		t.Fatalf("state %s, steps %v", s.State, v.fc.count)
+	}
+	v.advance(t, state.Cancelled) // and it stays so
+}
+
 func TestChecksFailThenFix(t *testing.T) {
 	v := newEnv(t, []string{"grep -q v2 feature.go"})
 	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
