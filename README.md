@@ -9,6 +9,7 @@ Tasks that don't block each other run in parallel. A task's plan is written once
 
 ```sh
 make build                        # → bin/smc (Go 1.25+)
+make install                      # → ~/go/bin/smc, to run it from any folder
 brew install gh && gh auth login  # PRs go through gh
 ```
 

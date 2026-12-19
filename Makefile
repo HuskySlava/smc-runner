@@ -1,9 +1,12 @@
 export GOTOOLCHAIN := local
 
-.PHONY: build test vet clean
+.PHONY: build install test vet clean
 
 build:
 	go build -o bin/smc ./cmd/smc
+
+install:
+	go install ./cmd/smc
 
 test:
 	go test ./...
