@@ -8,6 +8,7 @@
   <dl class="facts">
     <dt>Repo</dt><dd>{{$v.Task.Repo}}</dd>
     {{with $v.Task.DependsOn}}<dt>After</dt><dd>{{join .}}{{with $v.Blockers}} <span class="muted">(waiting on {{join .}})</span>{{end}}</dd>{{end}}
+    {{with $v.Jira}}<dt>Jira</dt><dd>{{if .URL}}<a href="{{.URL}}" target="_blank" rel="noopener">{{.Key}} ↗</a>{{else}}{{.Key}}{{end}}{{with .Status}} <span class="muted">· {{.}}</span>{{end}}</dd>{{end}}
     {{with $v.State.PRURL}}<dt>PR</dt><dd><a href="{{.}}" target="_blank" rel="noopener">{{.}} ↗</a></dd>{{end}}
     {{with $v.State.Branch}}<dt>Branch</dt><dd><code>{{.}}</code></dd>{{end}}
     {{with $v.State.Worktree}}<dt>Worktree</dt><dd><code>{{.}}</code></dd>{{end}}
@@ -73,7 +74,7 @@
 {{if .Versions}}
 <section id="plans" data-live>
   <h2>Plan versions</h2>
-  {{if eq $v.State.State "planning"}}<p class="flash">Writing v{{add $v.State.PlanVersion 1}}…{{with $v.State.Feedback}} <span class="muted">{{trunc 200 .}}</span>{{end}}</p>{{end}}
+  {{if and (eq $v.State.State "planning") (not $v.JiraWait)}}<p class="flash">Writing v{{add $v.State.PlanVersion 1}}…{{with $v.State.Feedback}} <span class="muted">{{trunc 200 .}}</span>{{end}}</p>{{end}}
   {{range $i, $p := .Versions}}
   <details {{if and (eq $i 0) (not (isPlanGate $v))}}open{{end}}>
     <summary>v{{$p.N}} · {{$p.Lines}} lines · {{trunc 140 $p.Why}}</summary>

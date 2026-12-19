@@ -38,6 +38,10 @@ type Project struct {
 	running  map[string]bool
 	cancels  map[string]context.CancelFunc
 	stopped  chan struct{} // closed and replaced whenever a task stops
+	process  int64         // this run's row in the store while tracked, else 0
+	jiraBusy bool          // refreshJira is reading issues
+	jiraURL  string
+	now      func() time.Time
 	log      *ring
 	wake     chan struct{}
 	wg       sync.WaitGroup
@@ -55,6 +59,15 @@ type TaskView struct {
 	Blockers  []string
 	Depth     int // longest dependency chain above it, for the gantt
 	DependsOn []string
+	Jira      *JiraView // nil = no link
+	JiraWait  bool      // planning waits for Jira to answer
+}
+
+// JiraView is a task's Jira issue as the UI sees it.
+type JiraView struct {
+	Key    string
+	URL    string // empty if unknown
+	Status string // empty until the issue is read
 }
 
 // Snapshot is a consistent view of the project.
@@ -69,12 +82,15 @@ type Snapshot struct {
 
 // Shared is what every project's engine shares.
 type Shared struct {
-	Claude pipeline.Claude
-	Hosts  codehost.Hosts
-	Usage  *pipeline.Usage
-	Slots  []pipeline.Limiter // global limit(s)
-	Out    io.Writer          // progress lines, prefixed with the project name
-	Sleep  func(ctx context.Context, d time.Duration) error
+	Claude  pipeline.Claude
+	Hosts   codehost.Hosts
+	Jira    pipeline.Jira // nil = not configured
+	JiraURL string        // site address for links, no trailing slash
+	Usage   *pipeline.Usage
+	Slots   []pipeline.Limiter // global limit(s)
+	Out     io.Writer          // progress lines, prefixed with the project name
+	Sleep   func(ctx context.Context, d time.Duration) error
+	Now     func() time.Time // default time.Now
 }
 
 // Open loads a project folder and wires its engine.
@@ -87,10 +103,15 @@ func Open(dir string, sh Shared) (*Project, error) {
 	if err != nil {
 		return nil, err
 	}
+	if sh.Now == nil {
+		sh.Now = time.Now
+	}
 	p := &Project{
 		Name:    filepath.Base(cfg.Dir),
 		Cfg:     cfg,
 		Store:   st,
+		jiraURL: sh.JiraURL,
+		now:     sh.Now,
 		running: map[string]bool{},
 		cancels: map[string]context.CancelFunc{},
 		stopped: make(chan struct{}),
@@ -98,8 +119,8 @@ func Open(dir string, sh Shared) (*Project, error) {
 		wake:    make(chan struct{}, 1),
 	}
 	e := &pipeline.Engine{
-		Proj: cfg, Store: st, Claude: sh.Claude, Hosts: sh.Hosts, Usage: sh.Usage,
-		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep,
+		Proj: cfg, Store: st, Claude: sh.Claude, Hosts: sh.Hosts, Jira: sh.Jira, Usage: sh.Usage,
+		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep, Now: sh.Now,
 	}
 	if cfg.MaxParallel > 0 {
 		e.Slots = append(e.Slots, pipeline.NewLimiter(cfg.MaxParallel))
@@ -144,6 +165,7 @@ func (p *Project) Wake() {
 
 // Run schedules until ctx is done, then waits for running tasks to stop.
 func (p *Project) Run(ctx context.Context) {
+	defer p.Track()()
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {
@@ -164,6 +186,7 @@ func (p *Project) Tick(ctx context.Context) {
 	p.mu.Lock()
 	tasks := p.tasks
 	p.mu.Unlock()
+	p.refreshJira(ctx, tasks)
 
 	for _, t := range tasks {
 		if ctx.Err() != nil {
@@ -185,21 +208,98 @@ func (p *Project) Tick(ctx context.Context) {
 			p.log.add("error: " + err.Error())
 			continue
 		}
+		jc, err := p.Store.JiraCheck(t.ID)
+		if err != nil {
+			p.log.add("error: " + err.Error())
+			continue
+		}
 		if why != "" {
 			p.Engine.Out.Write([]byte(fmt.Sprintf("%s %s: plan is stale (%s); re-planning\n", time.Now().Format("15:04:05"), t.ID, why)))
 			if err := pipeline.Replan(p.Store, s, why); err != nil {
 				p.log.add("error: " + err.Error())
 				continue
 			}
+		} else if why := pipeline.JiraBlocked(t, s, jc); why != "" {
+			s.StuckFrom, s.State, s.Reason = s.State, state.NeedsMe, why
+			s.NeedsMeAt = p.now()
+			if err := p.Store.Put(s); err != nil {
+				p.log.add("error: " + err.Error())
+				continue
+			}
+			p.Store.Event(t.ID, "state", s.State+": "+why)
+			p.Engine.Out.Write([]byte(fmt.Sprintf("%s %s: %s → %s: %s\n", time.Now().Format("15:04:05"), t.ID, s.StuckFrom, s.State, why)))
+			continue
 		}
-		if !p.runnable(t, s) {
+		if !p.runnable(t, s, jc) {
 			continue
 		}
 		p.start(ctx, t)
 	}
 }
 
-func (p *Project) runnable(t *task.Task, s *state.Task) bool {
+// refreshJira looks again at the issues that are due, in the background: a
+// slow Jira must not hold up the loop. The next pass acts on what it saw.
+func (p *Project) refreshJira(ctx context.Context, tasks []*task.Task) {
+	p.mu.Lock()
+	busy, problems := p.jiraBusy, p.problems
+	p.mu.Unlock()
+	if busy {
+		return
+	}
+	var due []*task.Task
+	for _, t := range tasks {
+		if t.Jira == "" || problems[t.ID] != "" {
+			continue
+		}
+		s, err := p.Store.Get(t.ID)
+		if err != nil {
+			p.log.add("error: " + err.Error())
+			continue
+		}
+		jc, err := p.Store.JiraCheck(t.ID)
+		if err != nil {
+			p.log.add("error: " + err.Error())
+			continue
+		}
+		if pipeline.JiraDue(t, s, jc, p.now()) {
+			due = append(due, t)
+		}
+	}
+	if len(due) == 0 {
+		return
+	}
+	p.mu.Lock()
+	p.jiraBusy = true
+	p.mu.Unlock()
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		failed := false
+		for _, t := range due {
+			if cur := p.lookup(t.ID); cur == nil || cur.Jira != t.Jira {
+				continue // edited meanwhile
+			}
+			if _, err := p.Engine.CheckJira(ctx, t); err != nil {
+				failed = true
+				if ctx.Err() != nil {
+					break
+				}
+				p.log.add(fmt.Sprintf("%s: error: %v", t.ID, err))
+			}
+		}
+		p.mu.Lock()
+		p.jiraBusy = false
+		p.mu.Unlock()
+		if !failed { // else the same checks are still due: leave them to the next tick
+			p.Wake()
+		}
+	}()
+}
+
+func (p *Project) runnable(t *task.Task, s *state.Task, jc *state.JiraCheck) bool {
+	if pipeline.JiraWaiting(t, s, jc) && p.now().Sub(jc.At) < pipeline.JiraRetry {
+		return false
+	}
 	gate := func(mode string) bool {
 		if mode == "auto" {
 			return true
@@ -374,21 +474,54 @@ func (p *Project) Snapshot() Snapshot {
 		if v.Problem != "" {
 			v.NeedsMe = true
 		}
+		var notes []string
 		for _, id := range t.DependsOn {
 			if b, err := p.Store.Get(id); err == nil && b.State != state.Done {
 				v.Blockers = append(v.Blockers, id)
 				if b.State == state.Cancelled {
-					v.Note = "blocked by cancelled " + id
+					notes = append(notes, "blocked by cancelled "+id)
 					v.NeedsMe = true
 				}
 			}
 		}
 		if pipeline.ChangedLate(t, s) {
-			v.Note = "task file changed after coding started; change not applied"
+			notes = append(notes, "task file changed after coding started; change not applied")
 		}
+		if t.Jira != "" {
+			notes = append(notes, p.viewJira(&v)...)
+		}
+		v.Note = strings.Join(notes, "; ")
 		snap.Tasks = append(snap.Tasks, v)
 	}
 	return snap
+}
+
+// viewJira fills in the Jira part of a linked task's view and returns notes
+// about it.
+func (p *Project) viewJira(v *TaskView) []string {
+	t, s := v.Task, v.State
+	v.Jira = &JiraView{Key: t.Jira}
+	if p.jiraURL != "" {
+		v.Jira.URL = p.jiraURL + "/browse/" + t.Jira
+	}
+	jc, err := p.Store.JiraCheck(t.ID)
+	if err != nil {
+		return []string{"can't load the Jira status: " + err.Error()}
+	}
+	if jc.Key == t.Jira && jc.Issue != nil {
+		v.Jira.URL, v.Jira.Status = jc.Issue.URL, jc.Issue.Status
+	}
+	var notes []string
+	if v.JiraWait = pipeline.JiraWaiting(t, s, jc); v.JiraWait {
+		notes = append(notes, "waiting for Jira, trying again by itself: "+jc.Err)
+	}
+	if pipeline.JiraChangedLate(t, s, jc) {
+		notes = append(notes, "Jira issue changed after coding started; change not applied")
+	}
+	if why := pipeline.JiraErrorLate(t, s, jc); why != "" {
+		notes = append(notes, "can't read Jira: "+why+"; its status may be old")
+	}
+	return notes
 }
 
 // depths gives each task the length of its longest dependency chain.

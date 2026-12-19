@@ -11,7 +11,7 @@ Tasks without dependencies run in parallel. A task is planned once its blockers'
 
 ```
 <project>/            # this folder
-  <repo-a>/           # each subfolder is a git repo with an origin on a code host (only GitHub works for now)
+  <repo-a>/           # each subfolder is a git repo with an origin on GitHub or Bitbucket Cloud
   <repo-b>/
   .smc/
     project.yaml      # you write this
@@ -24,7 +24,7 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 
 ## Wizard steps
 
-1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. Only GitHub works for now; Bitbucket is recognized but not supported yet. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
+1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. GitHub (github.com) and Bitbucket Cloud (bitbucket.org) work; company-hosted Bitbucket doesn't. For Bitbucket repos, also go through "Bitbucket setup" below. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
 2. **Checks per repo.** Propose the commands that must pass before a PR opens, based on what's there:
    - `go.mod` → `go test ./...`, `go vet ./...`
    - `package.json` → the `test`, `lint` and `typecheck` scripts that exist, e.g. `npm test`, `npm run lint`
@@ -37,6 +37,22 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 5. **Build the gantt.** Ask what the human wants built: a goal, a spec, or a list. Break it into tasks (rules below), then show the list as `ID · title · repo · after` and ask for changes before writing files.
 6. **Write the task files** and run `smc check` (below).
 7. **Tell the human how to start:** `smc add <project dir>` once, then `smc serve`, and open http://127.0.0.1:7777.
+
+## Bitbucket setup
+
+Only for repos on bitbucket.org. The human does steps 1 and 2. **Never ask for the token, and never write it to a file.**
+
+1. At id.atlassian.com > Security, create an **API token with scopes**, for the **Bitbucket** app, with `read:repository:bitbucket`, `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket`.
+2. Export it as `SMC_BITBUCKET_TOKEN` in the shell or service that runs smc.
+3. Set the email of the account that owns the token in the global config, `~/.config/smc-runner/config.yaml` (without it, smc uses `jira.email`):
+   ```yaml
+   bitbucket:
+     email: me@company.com
+   ```
+4. Git push and fetch use the human's own git setup (SSH), not the token.
+5. `smc check` tests reading only, not the write scope. Advise trying one small task on a throwaway repo first.
+
+smc doesn't wait for Pipelines builds, so put what must pass into the repo's `checks:`.
 
 ## project.yaml
 
@@ -89,7 +105,10 @@ Done when: a test shows the 6th attempt within a minute gets 429.
 - `title`: the main topic, 1–3 words (it becomes `{title}` in the commit).
 - `repo`: one key from `repos:` in project.yaml.
 - `depends_on`: ids that must merge first. Use `[]` or leave it out for none. No cycles.
-- Body: what to build and how to tell it's done. It can't be empty. The planning AI reads only this, the code, and its blockers' plans, so be specific.
+- `jira`: optional Jira issue key, like `CT-12`. The AI then also gets the issue's title and description; where they disagree with this file, this file wins. Needs the `jira:` block in the global config and `SMC_JIRA_TOKEN` (see the README).
+- Body: what to build and how to tell it's done. It can be empty only if the task has a `jira` link. The planning AI reads only this, the linked issue, the code, and its blockers' plans, so be specific.
+
+To create a task file from a Jira issue, run `smc jira add <KEY> --repo <name>` in this folder (`--repo` is optional with one repo; `--project <dir>` picks another folder). It writes `.smc/tasks/<KEY>.md` with the issue's title, `depends_on: []` and an empty body. Then shorten the title and fill in `depends_on`.
 
 ## Rules for a good gantt
 
@@ -102,8 +121,8 @@ Done when: a test shows the 6th attempt within a minute gets 429.
 
 ## Validate
 
-Run `smc check <project dir>`. It prints `ok` or a list of problems: a repo folder that isn't a git repo or has no `origin/<base_branch>`, a code host that is unknown, not supported yet or not logged in, a broken task header, a missing field, a repo not in project.yaml, an unknown dependency or a cycle. Fix them and run it again.
+Run `smc check <project dir>`. It prints `ok` or a list of problems: a repo folder that isn't a git repo or has no `origin/<base_branch>`, a code host that is unknown or not logged in, a Bitbucket token or email that is not set, a Bitbucket repo that can't be read, a broken task header, a missing field, a malformed `jira` key, a repo not in project.yaml, an unknown dependency or a cycle. Fix them and run it again.
 
 ## Later changes
 
-Task files can be added or edited at any time, even while the tool runs. A task that isn't coded yet gets re-planned when its file changes. Don't edit or delete the file of a task that is already coding or merged; add a new task instead.
+Task files can be added or edited at any time, even while the tool runs. A task that isn't coded yet gets re-planned when its file or the text of its Jira issue changes. Don't edit or delete the file of a task that is already coding or merged; add a new task instead.

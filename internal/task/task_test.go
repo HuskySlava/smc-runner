@@ -25,11 +25,20 @@ func TestParseErrors(t *testing.T) {
 		"no id":      "---\ntitle: T\nrepo: r\n---\nbody",
 		"no repo":    "---\nid: X\ntitle: T\n---\nbody",
 		"empty body": "---\nid: X\ntitle: T\nrepo: r\n---\n\n",
+		"lower key":  "---\nid: X\ntitle: T\nrepo: r\njira: ct-1\n---\nbody",
+		"number key": "---\nid: X\ntitle: T\nrepo: r\njira: 123\n---\nbody",
 	}
 	for name, src := range cases {
 		if _, err := Parse("x.md", []byte(src)); err == nil {
 			t.Errorf("%s: want error", name)
 		}
+	}
+}
+
+func TestParseJiraLinkAllowsEmptyBody(t *testing.T) {
+	tk, err := Parse("x.md", []byte("---\nid: X\ntitle: T\nrepo: r\njira: CT-1\n---\n"))
+	if err != nil || tk.Jira != "CT-1" || tk.Body != "" {
+		t.Fatalf("got %+v %v", tk, err)
 	}
 }
 

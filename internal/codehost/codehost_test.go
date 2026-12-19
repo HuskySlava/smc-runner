@@ -87,6 +87,44 @@ func TestName(t *testing.T) {
 	}
 }
 
+func TestRepoPath(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull) // no insteadOf rewrites
+	dir := t.TempDir()
+	if _, err := git.Run(dir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RepoPath(dir); err == nil {
+		t.Error("want error without an origin")
+	}
+	if _, err := git.Run(dir, "remote", "add", "origin", "x"); err != nil {
+		t.Fatal(err)
+	}
+	for addr, want := range map[string]string{
+		"git@bitbucket.org:me/repo.git":                  "me/repo",
+		"git@bitbucket.org:/me/repo":                     "me/repo",
+		"git@work-bb:me/repo.git":                        "me/repo",
+		"work-bb:me/repo.git/":                           "me/repo",
+		"ssh://git@altssh.bitbucket.org:443/me/repo.git": "me/repo",
+		"https://me:s3cret@bitbucket.org/me/repo.git":    "me/repo",
+		"https://bitbucket.org/me/my.repo/":              "me/my.repo",
+		"https://me:s3cret@bitbucket.org/":               "",
+		"https://me:s3cret%zz@bitbucket.org/me/repo":     "",
+		"/srv/s3cret/repo.git":                           "",
+		"file:///srv/s3cret/repo.git":                    "",
+	} {
+		if _, err := git.Run(dir, "remote", "set-url", "origin", addr); err != nil {
+			t.Fatal(err)
+		}
+		got, err := RepoPath(dir)
+		if got != want || (err == nil) != (want != "") {
+			t.Errorf("%s: got %q %v, want %q", addr, got, err, want)
+		}
+		if err != nil && strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("error leaks the address: %v", err)
+		}
+	}
+}
+
 func TestGetUnsupported(t *testing.T) {
 	if _, err := (Hosts{}).Get(Bitbucket); err == nil || err.Error() != "bitbucket is not supported yet" {
 		t.Fatalf("got %v", err)

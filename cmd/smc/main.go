@@ -9,11 +9,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"smc-runner/internal/git"
 	"sort"
 	"strings"
@@ -21,6 +23,9 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
+	"smc-runner/internal/bitbucket"
 	"smc-runner/internal/claude"
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
@@ -48,9 +53,11 @@ const usage = `smc - run coding tasks through Claude Code
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
   smc cancel  <project-dir> <task-id>
   smc jira    <KEY>                     show a Jira issue and where it can move (changes nothing)
+  smc jira add <KEY> [-repo name] [-project dir]
+                                        create a task file linked to the issue, in the current project
   smc notify-test                       send a sample desktop notification
 
-Flags go before the arguments. Global config: ` + "%s" + `
+Flags go before the arguments (for "jira add" also after them). Global config: ` + "%s" + `
 `
 
 func main() {
@@ -73,7 +80,13 @@ func main() {
 	case "status":
 		err = need(args, 1, func() error { return status(args[0]) })
 	case "check":
-		err = need(args, 1, func() error { return check(args[0], hosts()) })
+		err = need(args, 1, func() error {
+			g, err := config.LoadGlobal(*cfgPath)
+			if err != nil {
+				return err
+			}
+			return check(args[0], hosts(g))
+		})
 	case "show":
 		err = need(args, 2, func() error { return show(args[0], args[1]) })
 	case "run":
@@ -109,6 +122,10 @@ func main() {
 	case "cancel":
 		err = need(args, 2, func() error { return cancel(args[0], args[1]) })
 	case "jira":
+		if len(args) > 0 && args[0] == "add" {
+			err = jiraAdd(*cfgPath, args[1:])
+			break
+		}
 		err = need(args, 1, func() error { return jiraIssue(*cfgPath, args[0], os.Stdout) })
 	case "notify-test":
 		err = need(args, 0, func() error {
@@ -163,18 +180,39 @@ func (p *project) task(id string) (*task.Task, error) {
 }
 
 // hosts are the supported code hosts.
-func hosts() codehost.Hosts {
-	return codehost.Hosts{codehost.GitHub: github.GH{}}
+func hosts(g *config.Global) codehost.Hosts {
+	return codehost.Hosts{
+		codehost.GitHub:    github.GH{},
+		codehost.Bitbucket: bitbucket.Cloud{Email: g.BitbucketEmail()},
+	}
+}
+
+// jiraReader reads issues with the jira: settings as they are now, so a fix in
+// the global config works without a restart.
+type jiraReader struct{ cfgPath string }
+
+func (r jiraReader) Issue(ctx context.Context, key string) (*jira.Issue, error) {
+	g, err := config.LoadGlobal(r.cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	c, err := jira.New(g.Jira.URL, g.Jira.Email)
+	if err != nil {
+		return nil, err
+	}
+	return c.Issue(ctx, key)
 }
 
 // shared builds the engine settings every project shares.
-func shared(g *config.Global, out io.Writer) scheduler.Shared {
+func shared(g *config.Global, cfgPath string, out io.Writer) scheduler.Shared {
 	return scheduler.Shared{
-		Claude: claude.Runner{Bin: g.Claude.Bin, Env: g.Claude.Env},
-		Hosts:  hosts(),
-		Usage:  &pipeline.Usage{PauseAt: g.Limits.UsagePauseAt},
-		Slots:  []pipeline.Limiter{pipeline.NewLimiter(g.Limits.MaxParallel)},
-		Out:    out,
+		Claude:  claude.Runner{Bin: g.Claude.Bin, Env: g.Claude.Env},
+		Hosts:   hosts(g),
+		Jira:    jiraReader{cfgPath},
+		JiraURL: strings.TrimRight(strings.TrimSpace(g.Jira.URL), "/"),
+		Usage:   &pipeline.Usage{PauseAt: g.Limits.UsagePauseAt},
+		Slots:   []pipeline.Limiter{pipeline.NewLimiter(g.Limits.MaxParallel)},
+		Out:     out,
 	}
 }
 
@@ -183,7 +221,7 @@ func run(cfgPath, dir, id string) error {
 	if err != nil {
 		return err
 	}
-	sp, err := scheduler.Open(dir, shared(g, nil))
+	sp, err := scheduler.Open(dir, shared(g, cfgPath, nil))
 	if err != nil {
 		return err
 	}
@@ -193,6 +231,7 @@ func run(cfgPath, dir, id string) error {
 	if t == nil {
 		return fmt.Errorf("no task %s in %s", id, filepath.Join(config.SMCDir(sp.Dir()), "tasks"))
 	}
+	defer sp.Track()()
 	p := &project{cfg: sp.Cfg, store: sp.Store}
 	e := sp.Engine
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -229,6 +268,17 @@ func run(cfgPath, dir, id string) error {
 				return nil
 			case <-time.After(5 * time.Second):
 			}
+		case state.Planning:
+			if told != s.State {
+				told = s.State
+				fmt.Printf("%s waits for Jira; trying again every %s\n", id, pipeline.JiraRetry)
+			}
+			select {
+			case <-ctx.Done():
+				fmt.Println("\nstopped; run again to continue")
+				return nil
+			case <-time.After(pipeline.JiraRetry):
+			}
 		case state.PlanApproval, state.CodeApproval:
 			// The same gate can come back after a decline: key it by round too.
 			if gate := fmt.Sprintf("%s/%d/%d", s.State, s.PlanVersion, s.ReadyAt.UnixNano()); told != gate {
@@ -256,7 +306,7 @@ func runProject(cfgPath, dir string) error {
 	if err != nil {
 		return err
 	}
-	p, err := scheduler.Open(dir, shared(g, os.Stdout))
+	p, err := scheduler.Open(dir, shared(g, cfgPath, os.Stdout))
 	if err != nil {
 		return err
 	}
@@ -338,6 +388,10 @@ func retry(dir, id, hint string) error {
 		s.Feedback = strings.TrimSpace(s.Feedback + "\n\nHint from the human: " + hint)
 		s.FeedbackFromHuman = true
 	}
+	// First, so the old Jira error can't send the task straight back.
+	if err := p.store.ResetJiraCheck(id, time.Now()); err != nil {
+		return err
+	}
 	if err := p.store.Put(s); err != nil {
 		return err
 	}
@@ -401,7 +455,7 @@ func check(dir string, hosts codehost.Hosts) error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	checked := map[string]bool{} // each host is checked once
+	usable := map[string]bool{} // by host name; each host is checked once
 	var hostBad []string
 	for _, name := range names {
 		rd := filepath.Join(cfg.Dir, name)
@@ -415,10 +469,18 @@ func check(dir string, hosts codehost.Hosts) error {
 			bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
 		} else if h, err := hosts.Get(hn); err != nil {
 			bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
-		} else if !checked[hn] {
-			checked[hn] = true
-			if err := h.Check(); err != nil {
-				hostBad = append(hostBad, fmt.Sprintf("%s: %v", hn, err))
+		} else {
+			if _, checked := usable[hn]; !checked {
+				err := h.Check()
+				usable[hn] = err == nil
+				if err != nil {
+					hostBad = append(hostBad, fmt.Sprintf("%s: %v", hn, err))
+				}
+			}
+			if rc, ok := h.(codehost.RepoChecker); ok && usable[hn] {
+				if err := rc.CheckRepo(rd); err != nil {
+					bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
+				}
 			}
 		}
 		if _, err := git.Run(rd, "rev-parse", "--verify", "-q", "origin/"+cfg.BaseBranch); err != nil {
@@ -521,6 +583,122 @@ func jiraIssue(cfgPath, key string, out io.Writer) error {
 	return nil
 }
 
+// jiraAdd creates a task file from an issue. It only reads Jira.
+func jiraAdd(cfgPath string, args []string) error {
+	a, err := parseJiraAdd(args, cfgPath)
+	if err != nil {
+		return fmt.Errorf("%w\nusage: smc jira add <KEY> [-repo name] [-project dir]", err)
+	}
+	path, err := addJiraTask(context.Background(), jiraReader{a.cfgPath}, a.dir, a.key, a.repo)
+	if err != nil {
+		return err
+	}
+	fmt.Println("created", path)
+	return nil
+}
+
+type jiraAddArgs struct{ key, repo, dir, cfgPath string }
+
+// parseJiraAdd takes the flags before or after the key.
+func parseJiraAdd(args []string, cfgPath string) (jiraAddArgs, error) {
+	var a jiraAddArgs
+	fs := flag.NewFlagSet("jira add", flag.ContinueOnError)
+	fs.SetOutput(io.Discard) // the caller prints the error
+	fs.StringVar(&a.repo, "repo", "", "repo of the task")
+	fs.StringVar(&a.dir, "project", ".", "project folder")
+	fs.StringVar(&a.cfgPath, "config", cfgPath, "global config file")
+	var keys []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return a, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		keys = append(keys, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(keys) != 1 {
+		return a, fmt.Errorf("want one issue key, got %d", len(keys))
+	}
+	a.key = keys[0]
+	return a, nil
+}
+
+// addJiraTask writes .smc/tasks/<key>.md, linked to the issue.
+func addJiraTask(ctx context.Context, jc pipeline.Jira, dir, key, repo string) (string, error) {
+	if err := jira.CheckKey(key); err != nil {
+		return "", err
+	}
+	cfg, err := config.LoadProject(dir)
+	if err != nil {
+		return "", err
+	}
+	names := slices.Sorted(maps.Keys(cfg.Repos))
+	if repo == "" {
+		if len(names) != 1 {
+			return "", fmt.Errorf("-repo is required: the project's repos are %v", names)
+		}
+		repo = names[0]
+	}
+	if _, ok := cfg.Repos[repo]; !ok {
+		return "", fmt.Errorf("repo %q is not in project.yaml; it has %v", repo, names)
+	}
+	tasksDir := filepath.Join(config.SMCDir(cfg.Dir), "tasks")
+	path := filepath.Join(tasksDir, key+".md")
+	if _, err := os.Lstat(path); err == nil {
+		return "", fmt.Errorf("%s already exists", path)
+	}
+	tasks, err := task.LoadDir(tasksDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warning:", err)
+	}
+	for _, t := range tasks {
+		if t.ID == key {
+			return "", fmt.Errorf("task %s already exists in %s", key, t.Path)
+		}
+	}
+
+	is, err := jc.Issue(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	head, err := yaml.Marshal(struct {
+		ID        string    `yaml:"id"`
+		Title     yaml.Node `yaml:"title"`
+		Repo      string    `yaml:"repo"`
+		Jira      string    `yaml:"jira"`
+		DependsOn []string  `yaml:"depends_on"`
+	}{
+		ID:    key,
+		Title: yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: is.Summary},
+		Repo:  repo, Jira: key, DependsOn: []string{},
+	})
+	if err != nil {
+		return "", err
+	}
+	data := []byte("---\n" + string(head) + "---\n")
+	if t, err := task.Parse(path, data); err != nil {
+		return "", err
+	} else if t.Title != is.Summary {
+		return "", fmt.Errorf("can't write the title %q safely; create %s by hand", is.Summary, path)
+	}
+
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Close()); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
 //go:embed guide.md
 var guide []byte
 
@@ -585,7 +763,7 @@ func serve(cfgPath, addr string) error {
 	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		return fmt.Errorf("refusing to listen on %s: the page is for localhost only", addr)
 	}
-	sh := shared(g, os.Stdout)
+	sh := shared(g, cfgPath, os.Stdout)
 	hub := &scheduler.Hub{GlobalPath: cfgPath, Shared: sh}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

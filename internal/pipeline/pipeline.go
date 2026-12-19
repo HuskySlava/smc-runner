@@ -33,6 +33,7 @@ type Engine struct {
 	Store  *state.Store
 	Claude Claude
 	Hosts  codehost.Hosts
+	Jira   Jira      // nil = not configured
 	Out    io.Writer // progress lines
 	Usage  *Usage    // shared by all projects; nil = no pausing
 	Slots  []Limiter // AI steps wait for a slot in each (global, project)
@@ -120,7 +121,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 }
 
 // step does one state's work and moves s on. waiting is true at a gate
-// with no decision yet.
+// with no decision yet, or while Jira is unreachable.
 func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting bool, err error) {
 	switch s.State {
 	case state.New:
@@ -129,7 +130,7 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 		}
 		return false, e.setup(t, s)
 	case state.Planning:
-		return false, e.plan(ctx, t, s)
+		return e.plan(ctx, t, s)
 	case state.PlanReview:
 		return false, e.planReview(ctx, t, s)
 	case state.PlanApproval:
@@ -236,14 +237,23 @@ func (e *Engine) setup(t *task.Task, s *state.Task) error {
 	return nil
 }
 
-func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
+func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) (waiting bool, err error) {
+	// First of all: this is saved also when the step gets stuck or waits
+	// below, so Stale doesn't report the same change again.
+	s.TaskHash, s.BlockerPlans = t.Hash, e.blockerPlans(t)
+	fix := s.PlanSession != "" && s.Feedback != ""
+	if !fix {
+		if waiting, err := e.pinJira(ctx, t, s); waiting || err != nil {
+			return waiting, err
+		}
+	}
 	// Re-plans skip setup: don't spend a plan on a host that can't be used.
 	if _, err := e.host(t); err != nil {
-		return err
+		return false, err
 	}
 	sp, err := e.stepPrompt(config.StepPlan, "plan.md")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if ahead, err := git.AheadOf(s.Worktree, e.Proj.BaseBranch); err == nil && ahead == 0 {
 		// Nothing of ours yet: plan against the latest main.
@@ -253,9 +263,8 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 	}
 	st := e.stepCfg(config.StepPlan, sp, s.Worktree)
 	st.Tools = readOnlyTools
-	s.TaskHash, s.BlockerPlans = t.Hash, e.blockerPlans(t)
 	why := "First plan."
-	if s.PlanSession != "" && s.Feedback != "" {
+	if fix {
 		cur, _ := os.ReadFile(e.planPath(t.ID))
 		st.Resume = s.PlanSession
 		if s.FeedbackFromHuman {
@@ -270,33 +279,33 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) error {
 		st.Prompt += "\n\nThe current plan file, for reference (the human may have edited it):\n\n" + string(cur)
 	} else {
 		if s.PlanVersion > 0 {
-			why = "Re-planned: the task or a blocker's plan changed."
+			why = "Re-planned: the task, its Jira issue or a blocker's plan changed."
 		}
-		st.Prompt = t.Text() + e.blockerContext(t) + humanNotes(s.HumanPlanNotes)
+		st.Prompt = taskText(t, s) + e.blockerContext(t) + humanNotes(s.HumanPlanNotes)
 	}
 	res, err := e.run(ctx, t.ID, config.StepPlan, st)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if strings.TrimSpace(res.Text) == "" {
-		return stuck("plan step returned an empty plan")
+		return false, stuck("plan step returned an empty plan")
 	}
 	s.PlanSession = res.SessionID
 	s.PlanVersion++
 	dir := e.taskDir("plans", t.ID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("plan-v%d.md", s.PlanVersion)), []byte(res.Text), 0o644); err != nil {
-		return err
+		return false, err
 	}
 	os.WriteFile(filepath.Join(dir, fmt.Sprintf("plan-v%d.why.txt", s.PlanVersion)), []byte(why), 0o644)
 	if err := os.WriteFile(e.planPath(t.ID), []byte(res.Text), 0o644); err != nil {
-		return err
+		return false, err
 	}
 	s.Feedback = ""
 	s.State = state.PlanReview
-	return nil
+	return false, nil
 }
 
 // blockerPlans snapshots the blockers' plan versions.
@@ -351,7 +360,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 	st := e.stepCfg(config.StepPlanReview, sp, s.Worktree)
 	st.Tools = readOnlyTools
 	st.JSONSchema = verdictSchema
-	st.Prompt = t.Text() + e.blockerContext(t) + humanNotes(s.HumanPlanNotes) + "\n\nPlan:\n\n" + string(plan)
+	st.Prompt = taskText(t, s) + e.blockerContext(t) + humanNotes(s.HumanPlanNotes) + "\n\nPlan:\n\n" + string(plan)
 	v, err := e.verdict(ctx, t.ID, config.StepPlanReview, st)
 	if err != nil {
 		return err
@@ -365,6 +374,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 	s.Feedback, s.FeedbackFromHuman = feedback(v), false
 	if s.PlanRounds >= e.Proj.Retries.PlanReview {
 		s.State = state.Planning // where a retry continues
+		// retryState in timeline.go knows this wording.
 		return stuck("plan review declined %d times in a row", s.PlanRounds)
 	}
 	s.State = state.Planning
@@ -417,7 +427,7 @@ func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 		if err != nil {
 			return err
 		}
-		st.Prompt = t.Text() + "\n\nApproved plan:\n\n" + string(plan) + checksNote(e.Proj.Repos[t.Repo].Checks)
+		st.Prompt = taskText(t, s) + "\n\nApproved plan:\n\n" + string(plan) + checksNote(e.Proj.Repos[t.Repo].Checks)
 	}
 	res, err := e.run(ctx, t.ID, config.StepCode, st)
 	if err != nil {
@@ -453,6 +463,7 @@ func (e *Engine) runChecks(t *task.Task, s *state.Task) (bool, error) {
 		s.FeedbackFromHuman = false
 		s.State = state.Coding
 		if s.CodeRounds >= e.Proj.Retries.CodeFix {
+			// retryState in timeline.go knows this wording.
 			return false, stuck("checks failed (%s), %d fix rounds in a row", c, s.CodeRounds)
 		}
 		return false, nil
@@ -502,7 +513,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 	st.Tools = []string{"Read", "Grep", "Glob", "Bash"}
 	st.AllowedTools = append([]string{"Bash(git diff *)", "Bash(git log *)", "Bash(git show *)"}, st.AllowedTools...)
 	st.JSONSchema = verdictSchema
-	st.Prompt = t.Text() + "\n\nApproved plan:\n\n" + string(plan) + humanNotes(s.HumanCodeNotes) + "\n\nBase branch: " + e.Proj.BaseBranch
+	st.Prompt = taskText(t, s) + "\n\nApproved plan:\n\n" + string(plan) + humanNotes(s.HumanCodeNotes) + "\n\nBase branch: " + e.Proj.BaseBranch
 	v, err := e.verdict(ctx, t.ID, config.StepCodeReview, st)
 	if err != nil {
 		return err
@@ -525,6 +536,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 	s.Feedback, s.FeedbackFromHuman = feedback(v), false
 	s.State = state.Coding
 	if s.CodeRounds >= e.Proj.Retries.CodeFix {
+		// retryState in timeline.go knows this wording.
 		return stuck("code review declined, %d fix rounds in a row", s.CodeRounds)
 	}
 	return nil
@@ -580,7 +592,11 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	defer lock.(*sync.Mutex).Unlock()
 
 	// Restart after the merge went through: just finish up.
-	if _, status, err := host.Mergeable(repo, s.PRNumber); err == nil && strings.HasPrefix(status, "MERGED") {
+	_, status, err := host.Mergeable(repo, s.PRNumber)
+	if err != nil {
+		return stuck("check PR: %v", err) // it may have merged: don't push to it
+	}
+	if strings.HasPrefix(status, "MERGED") {
 		e.say("%s: PR already merged; cleaning up", t.ID)
 		e.cleanup(t, s)
 		return nil
@@ -606,7 +622,7 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	st := e.stepCfg(config.StepCommitMessage, sp, s.Worktree)
 	st.Tools = []string{}
 	st.JSONSchema = summarySchema
-	st.Prompt = t.Text() + "\n\nChanged files:\n" + stat
+	st.Prompt = taskText(t, s) + "\n\nChanged files:\n" + stat
 	res, err := e.run(ctx, t.ID, config.StepCommitMessage, st)
 	if err != nil {
 		return err
@@ -619,7 +635,6 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	}
 	subject := CommitSubject(e.Proj.CommitFormat, t, sum.Summary)
 
-	var status string
 	for i := range 5 {
 		ok, st, err := host.Mergeable(repo, s.PRNumber)
 		if err != nil {
@@ -628,6 +643,11 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 		status = st
 		if ok {
 			break
+		}
+		if strings.HasPrefix(st, "MERGED") { // by hand, in the meantime
+			e.say("%s: PR already merged; cleaning up", t.ID)
+			e.cleanup(t, s)
+			return nil
 		}
 		if !strings.Contains(st, "UNKNOWN") || i == 4 {
 			return stuck("PR is not mergeable (%s)", st)
@@ -776,7 +796,7 @@ func (e *Engine) verdict(ctx context.Context, id, step string, st claude.Step) (
 // retries after a usage limit reset.
 func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*claude.Result, error) {
 	for {
-		if err := e.waitForUsage(ctx); err != nil {
+		if err := e.waitForUsage(ctx, id); err != nil {
 			return nil, err
 		}
 		logDir := e.taskDir("logs", id)
@@ -786,7 +806,7 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 		n, _ := filepath.Glob(filepath.Join(logDir, "*"))
 		st.LogPath = filepath.Join(logDir, fmt.Sprintf("%02d-%s.jsonl", len(n)+1, step))
 
-		if err := e.acquire(ctx); err != nil {
+		if err := e.acquire(ctx, id); err != nil {
 			return nil, err
 		}
 		e.say("%s: %s (%s)…", id, step, st.Model)
@@ -806,7 +826,7 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 				}
 				e.say("%s: usage limit hit; waiting until %s", id, at.Format("Jan 2 15:04"))
 				e.Store.Event(id, "usage", "limit hit; waiting until "+at.Format(time.RFC3339))
-				if err := e.pause(ctx, at, "limit hit"); err != nil {
+				if err := e.pause(ctx, id, at, "limit hit"); err != nil {
 					return nil, err
 				}
 				continue
@@ -826,29 +846,50 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 }
 
 // waitForUsage sleeps while any usage window is at or over the pause level.
-func (e *Engine) waitForUsage(ctx context.Context) error {
+func (e *Engine) waitForUsage(ctx context.Context, id string) error {
 	until, why := e.Usage.pauseUntil(e.Now())
 	if until.IsZero() {
 		return nil
 	}
 	e.say("usage %s at or over %.0f%%; pausing until %s", why, e.Usage.PauseAt*100, until.Format("Jan 2 15:04"))
-	if err := e.pause(ctx, until, why+" over pause level"); err != nil {
+	if err := e.pause(ctx, id, until, why+" over pause level"); err != nil {
 		return err
 	}
 	e.Usage.clear()
 	return nil
 }
 
-// pause sleeps until a minute after the usage resets.
-func (e *Engine) pause(ctx context.Context, until time.Time, why string) error {
+// pause makes the task sleep until a minute after the usage resets.
+func (e *Engine) pause(ctx context.Context, id string, until time.Time, why string) error {
 	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why})
+	defer e.startWait(id, waitUsage)()
 	e.Usage.enter(until.Add(time.Minute))
 	err := e.Sleep(ctx, until.Sub(e.Now())+time.Minute)
 	e.Usage.leave(err == nil)
 	return err
 }
 
-func (e *Engine) acquire(ctx context.Context) error {
+// startWait records that the task's step can't go on; stop records the end.
+// Waits under minWait are forgotten.
+func (e *Engine) startWait(id, why string) (stop func()) {
+	start := e.Now().Round(0) // wall clock: a sleeping laptop counts
+	row, err := e.Store.StartWait(id, why, start)
+	if err != nil {
+		return func() {}
+	}
+	return func() {
+		end := e.Now().Round(0)
+		if end.Sub(start) < minWait {
+			e.Store.DropWait(row)
+			return
+		}
+		e.Store.EndWait(row, end)
+	}
+}
+
+// acquire takes a slot in every limiter, waiting for a free one.
+func (e *Engine) acquire(ctx context.Context, id string) error {
+	defer e.startWait(id, waitSlot)()
 	for i, l := range e.Slots {
 		if err := l.acquire(ctx); err != nil {
 			for _, held := range e.Slots[:i] {

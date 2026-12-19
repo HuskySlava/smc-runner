@@ -96,7 +96,7 @@ func fakeClaude(t *testing.T, stream string, exit int) string {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(dir, "claude")
-	script := "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR|${ANTHROPIC_API_KEY:-unset}|${SMC_JIRA_TOKEN:-unset}\" >&2\ncat " + data + "\nexit " + string(rune('0'+exit)) + "\n"
+	script := "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR|${ANTHROPIC_API_KEY:-unset}|${SMC_JIRA_TOKEN:-unset}|${SMC_BITBUCKET_TOKEN:-unset}\" >&2\ncat " + data + "\nexit " + string(rune('0'+exit)) + "\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +106,7 @@ func fakeClaude(t *testing.T, stream string, exit int) string {
 func TestRun(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
 	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv(secret.BitbucketToken, "tok-should-not-leak")
 	log := filepath.Join(t.TempDir(), "step.jsonl")
 	r := Runner{Bin: fakeClaude(t, okStream, 0), Env: map[string]string{"CLAUDE_CONFIG_DIR": "/cfg"}}
 
@@ -116,7 +117,7 @@ func TestRun(t *testing.T) {
 	if res.SessionID != "s-1" || res.ExitCode != 0 {
 		t.Fatalf("bad result: %+v", res)
 	}
-	if got := strings.TrimSpace(res.Stderr); got != "/cfg|unset|unset" {
+	if got := strings.TrimSpace(res.Stderr); got != "/cfg|unset|unset|unset" {
 		t.Fatalf("env not passed/stripped correctly: %q", got)
 	}
 	b, _ := os.ReadFile(log)
@@ -126,16 +127,22 @@ func TestRun(t *testing.T) {
 }
 
 func TestEnvCantBringSecretsBack(t *testing.T) {
-	t.Setenv(secret.JiraToken, "tok-should-not-leak")
 	t.Setenv("SMC_TEST_PLAIN", "plain")
+	for _, name := range []string{secret.JiraToken, secret.BitbucketToken} {
+		t.Setenv(name, "tok-should-not-leak")
+	}
 	env := Runner{Env: map[string]string{
-		secret.JiraToken: "tok-should-not-leak",
-		"A":              "$SMC_JIRA_TOKEN",
-		"B":              "x${SMC_JIRA_TOKEN}y",
-		"C":              "$SMC_TEST_PLAIN/c",
+		secret.JiraToken:      "tok-should-not-leak",
+		secret.BitbucketToken: "tok-should-not-leak",
+		"A":                   "$SMC_JIRA_TOKEN",
+		"B":                   "x${SMC_BITBUCKET_TOKEN}y",
+		"C":                   "$SMC_TEST_PLAIN/c",
 	}}.env()
-	if s := strings.Join(env, "\n"); strings.Contains(s, "tok-should-not-leak") || strings.Contains(s, secret.JiraToken) {
-		t.Fatalf("token in env:\n%s", s)
+	s := strings.Join(env, "\n")
+	for _, bad := range []string{"tok-should-not-leak", secret.JiraToken, secret.BitbucketToken} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("%s in env:\n%s", bad, s)
+		}
 	}
 	for _, want := range []string{"A=", "B=xy", "C=plain/c"} {
 		if !slices.Contains(env, want) {

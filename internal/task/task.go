@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"smc-runner/internal/jira"
 )
 
 type Task struct {
@@ -20,6 +22,7 @@ type Task struct {
 	Title     string   `yaml:"title"`
 	Repo      string   `yaml:"repo"`
 	DependsOn []string `yaml:"depends_on"`
+	Jira      string   `yaml:"jira"` // optional issue key; its text is added to the body
 	Body      string   `yaml:"-"`
 	Path      string   `yaml:"-"`
 	Hash      string   `yaml:"-"` // of the file; a change makes an unstarted plan stale
@@ -49,8 +52,13 @@ func Parse(path string, data []byte) (*Task, error) {
 		return nil, fmt.Errorf("%s: title is required", path)
 	case t.Repo == "":
 		return nil, fmt.Errorf("%s: repo is required", path)
-	case t.Body == "":
+	case t.Body == "" && t.Jira == "":
 		return nil, fmt.Errorf("%s: description is empty", path)
+	}
+	if t.Jira != "" {
+		if err := jira.CheckKey(t.Jira); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
 	}
 	return t, nil
 }

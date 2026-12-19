@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
+	"smc-runner/internal/jira"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -78,7 +80,7 @@ func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
-		Claude: stubClaude{}, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Usage: usage,
+		Claude: stubClaude{}, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Jira: stubJira{}, Usage: usage,
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -200,6 +202,51 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.CodeApproval)
 	post(h, "127.0.0.1:7777", "/p/shop/t/A/approve", url.Values{"token": {s.token}})
 	waitState(t, hub, "A", state.Done)
+}
+
+// stubJira knows CT-1; for any other key Jira is down.
+type stubJira struct{}
+
+func (stubJira) Issue(_ context.Context, key string) (*jira.Issue, error) {
+	if key != "CT-1" {
+		return nil, fmt.Errorf("%w: %s: HTTP 503", jira.ErrUnavailable, key)
+	}
+	return &jira.Issue{Key: key, Summary: "T", Status: jira.Status{Name: "In Progress"}, URL: "https://jira.example/browse/CT-1"}, nil
+}
+
+func TestJiraOnTaskPage(t *testing.T) {
+	_, h, hub := setup(t)
+	tasks := filepath.Join(config.SMCDir(hub.Project("shop").Dir()), "tasks")
+	os.WriteFile(filepath.Join(tasks, "J.md"), []byte("---\nid: J\ntitle: T\nrepo: app\njira: CT-1\n---\n"), 0o644)
+	os.WriteFile(filepath.Join(tasks, "K.md"), []byte("---\nid: K\ntitle: T\nrepo: app\njira: CT-2\n---\n"), 0o644)
+	waitState(t, hub, "J", state.PlanApproval)
+	deadline := time.Now().Add(10 * time.Second)
+	for { // K is planning a moment before the first read fails
+		if c, _ := hub.Project("shop").Store.JiraCheck("K"); c.Err != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("K's issue was never read")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitState(t, hub, "K", state.Planning)
+
+	_, body := get(t, h, "/p/shop/t/J")
+	for _, want := range []string{`<a href="https://jira.example/browse/CT-1" target="_blank" rel="noopener">CT-1 ↗</a>`, "In Progress"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q:\n%s", want, body)
+		}
+	}
+	_, body = get(t, h, "/p/shop/t/K")
+	for _, want := range []string{"waits for Jira", "waiting for Jira, trying again by itself", "CT-2"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "Writing v") {
+		t.Fatalf("nothing is being written:\n%s", body)
+	}
 }
 
 func TestAddProject(t *testing.T) {

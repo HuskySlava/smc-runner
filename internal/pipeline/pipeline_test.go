@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,6 +66,8 @@ type fakeHost struct {
 	comments                 []string
 	subject                  string
 	human                    []codehost.Comment
+	byHand                   bool  // the PR was merged outside the tool
+	mergeableErr             error // Mergeable fails with it
 }
 
 func (h *fakeHost) Check() error { return nil }
@@ -81,7 +84,10 @@ func (h *fakeHost) HumanComments(string, int, time.Time) ([]codehost.Comment, er
 	return h.human, nil
 }
 func (h *fakeHost) Mergeable(string, int) (bool, string, error) {
-	if h.merged > 0 {
+	if h.mergeableErr != nil {
+		return false, "", h.mergeableErr
+	}
+	if h.merged > 0 || h.byHand {
 		return false, "MERGED/UNKNOWN/UNKNOWN", nil
 	}
 	return true, "OPEN/MERGEABLE/CLEAN", nil
@@ -249,7 +255,10 @@ func TestChecksFailThenFix(t *testing.T) {
 func TestChecksDontGetSecrets(t *testing.T) {
 	v := newEnv(t, nil)
 	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv(secret.BitbucketToken, "tok-should-not-leak")
 	t.Setenv("SMC_TEST_PLAIN", "still-here")
+	var said strings.Builder
+	v.e.Out, v.e.Now = &said, time.Now
 	dir := t.TempDir()
 	out, err := v.e.runCheck("SA-1", dir, "env")
 	if err != nil {
@@ -261,12 +270,17 @@ func TestChecksDontGetSecrets(t *testing.T) {
 	}
 	log, _ := os.ReadFile(logs[0])
 	for _, s := range []string{out, string(log)} {
-		if strings.Contains(s, secret.JiraToken) || strings.Contains(s, "tok-should-not-leak") {
-			t.Errorf("token reached the check:\n%s", s)
+		for _, bad := range []string{secret.JiraToken, secret.BitbucketToken, "tok-should-not-leak"} {
+			if strings.Contains(s, bad) {
+				t.Errorf("%s reached the check:\n%s", bad, s)
+			}
 		}
 		if !strings.Contains(s, "SMC_TEST_PLAIN=still-here") || !strings.Contains(s, "PWD="+dir) {
 			t.Errorf("the rest of the environment should stay:\n%s", s)
 		}
+	}
+	if strings.Contains(said.String(), "tok-should-not-leak") {
+		t.Errorf("token in the progress lines:\n%s", said.String())
 	}
 }
 
@@ -369,7 +383,7 @@ func TestOnePausePerLimit(t *testing.T) {
 		errs <- err
 	}()
 	<-asleep
-	go func() { errs <- v.e.waitForUsage(ctx) }() // sees it before starting
+	go func() { errs <- v.e.waitForUsage(ctx, "SA-2") }() // sees it before starting
 	<-asleep
 	if got() != "pause 13:01" {
 		t.Fatalf("while waiting: %s", got())
@@ -392,15 +406,16 @@ func TestCancelledPauseDoesNotResume(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	e := &Engine{Usage: u, Now: func() time.Time { return now }, Sleep: sleepCtx}
-	if err := e.pause(ctx, now.Add(time.Hour), "limit hit"); err == nil {
+	e := newEnv(t, nil).e
+	e.Usage, e.Now, e.Sleep = u, func() time.Time { return now }, sleepCtx
+	if err := e.pause(ctx, "SA-1", now.Add(time.Hour), "limit hit"); err == nil {
 		t.Fatal("want the ctx error")
 	}
 	if got() != "pause 13:01" {
 		t.Fatalf("got %s", got())
 	}
 	e.Usage = nil // no shared usage: must not crash
-	e.pause(ctx, now, "limit hit")
+	e.pause(ctx, "SA-1", now, "limit hit")
 }
 
 func TestPauseAnnouncedAgainWhenMuchLater(t *testing.T) {
@@ -450,6 +465,142 @@ func TestNeedsMeAt(t *testing.T) {
 		s.State = state.CodeReview
 		v.e.Store.Put(s)
 		check(v.advance(t, state.NeedsMe), now)
+	}
+}
+
+// A retry at a limit must continue, in the timeline, from where the engine does.
+func TestTimelineKnowsRetryLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name, checks, declines, stuckFrom, kind string
+	}{
+		{"checks", "test -f nope", "", state.Coding, KindCode},
+		{"code review", "", "code_review", state.Coding, KindCode},
+		{"plan review", "", "plan_review", state.Planning, KindPlan},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var checks []string
+			if tt.checks != "" {
+				checks = []string{tt.checks}
+			}
+			v := newEnv(t, checks)
+			v.e.Proj.Approvals.Plan = "auto"
+			if tt.declines != "" {
+				v.fc.byStep[tt.declines] = func(claude.Step, int) *claude.Result { return decline("no good") }
+			}
+			s := v.advance(t, state.NeedsMe)
+			if s.StuckFrom != tt.stuckFrom {
+				t.Fatalf("stuck from %s, want %s", s.StuckFrom, tt.stuckFrom)
+			}
+			v.e.Store.Event("SA-1", "retry", "")
+			ev, err := v.e.Store.AllEvents("SA-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ph := Phases(ev, nil, nil, nil, v.e.Proj.Retries.CodeFix, time.Now())
+			if len(ph) < 3 {
+				t.Fatalf("phases: %+v", ph)
+			}
+			failed, bad, last := ph[len(ph)-3], ph[len(ph)-2], ph[len(ph)-1]
+			if bad.Kind != KindBad || bad.Note != s.Reason {
+				t.Fatalf("stuck phase: %+v", bad)
+			}
+			if last.Kind != tt.kind || last.Note != "" || !last.End.IsZero() {
+				t.Fatalf("after the retry: %+v, want an open %s phase", last, tt.kind)
+			}
+			if tt.checks != "" && (failed.Kind != KindTests || failed.Note != "failed") {
+				t.Fatalf("failed checks: %+v", failed)
+			}
+		})
+	}
+}
+
+func TestUsageWaitsAreSaved(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Usage = &Usage{PauseAt: 0.6}
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	now := start
+	v.e.Now = func() time.Time { return now }
+	v.e.Sleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+	v.fc.byStep["plan"] = func(_ claude.Step, n int) *claude.Result {
+		if n == 1 { // limit hit, reset unknown: 15m + 1m
+			return &claude.Result{IsError: true, Text: "You've hit your limit"}
+		}
+		r := &claude.Result{Text: "plan"} // over the pause level: 1h + 1m
+		r.RateLimit = &claude.RateLimitInfo{Status: "allowed", Windows: map[string]claude.Window{
+			"five_hour": {Utilization: 0.7, ResetsAt: now.Add(time.Hour).Unix()},
+		}}
+		return r
+	}
+	v.advance(t, state.PlanApproval)
+	ws, err := v.e.Store.Waits("SA-1")
+	if err != nil || len(ws) != 2 {
+		t.Fatalf("waits: %+v %v, want the limit hit and the pause", ws, err)
+	}
+	mid := start.Add(16 * time.Minute)
+	for i, want := range []state.Wait{
+		{Why: "Claude usage limit", Start: start, End: mid},
+		{Why: "Claude usage limit", Start: mid, End: mid.Add(61 * time.Minute)},
+	} {
+		if ws[i] != want {
+			t.Fatalf("wait %d: %+v, want %+v", i, ws[i], want)
+		}
+	}
+}
+
+func TestInterruptedWaitIsClosed(t *testing.T) {
+	v := newEnv(t, nil)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	v.e.Now = func() time.Time { return now }
+	v.e.Sleep = func(context.Context, time.Duration) error {
+		now = now.Add(5 * time.Minute)
+		return context.Canceled
+	}
+	v.fc.byStep["plan"] = func(claude.Step, int) *claude.Result {
+		return &claude.Result{IsError: true, Text: "You've hit your limit"}
+	}
+	if _, err := v.e.Advance(context.Background(), v.t); err == nil {
+		t.Fatal("want the sleep's error")
+	}
+	ws, _ := v.e.Store.Waits("SA-1")
+	if len(ws) != 1 || ws[0].End.Sub(ws[0].Start) != 5*time.Minute {
+		t.Fatalf("waits: %+v", ws)
+	}
+}
+
+func TestSlotWaitIsSaved(t *testing.T) {
+	v := newEnv(t, nil)
+	slot := NewLimiter(1)
+	v.e.Slots = []Limiter{slot}
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var offset atomic.Int64
+	v.e.Now = func() time.Time { return start.Add(time.Duration(offset.Load())) }
+	if err := slot.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := v.e.Advance(context.Background(), v.t)
+		done <- err
+	}()
+
+	var ws []state.Wait
+	for deadline := time.Now().Add(10 * time.Second); len(ws) == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no wait saved while the slot is taken")
+		}
+		ws, _ = v.e.Store.Waits("SA-1")
+	}
+	if ws[0].Why != "for a free slot" || !ws[0].End.IsZero() {
+		t.Fatalf("want an open wait, got %+v", ws[0])
+	}
+	offset.Store(int64(10 * time.Minute))
+	slot.release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ws, _ = v.e.Store.Waits("SA-1") // the review got its slot at once: nothing saved
+	if len(ws) != 1 || ws[0].End.Sub(ws[0].Start) != 10*time.Minute {
+		t.Fatalf("waits: %+v", ws)
 	}
 }
 
@@ -643,6 +794,43 @@ func TestRestartAfterMergeFinishes(t *testing.T) {
 	s = v.advance(t, state.Done)
 	if v.host.merged != before {
 		t.Fatalf("must not merge twice")
+	}
+}
+
+func TestMergedByHandFinishes(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+	v.fc.byStep["commit_message"] = func(claude.Step, int) *claude.Result {
+		v.host.byHand = true
+		return structured(map[string]string{"summary": "Added the flag."})
+	}
+	s := v.advance(t, state.Done)
+	if v.host.merged != 0 {
+		t.Fatal("must not merge a merged PR")
+	}
+	if _, err := os.Stat(s.Worktree); !os.IsNotExist(err) {
+		t.Fatal("worktree should be removed")
+	}
+}
+
+func TestUnreadablePRIsNotPushedTo(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan = "auto"
+	v.advance(t, state.CodeApproval)
+	pushToMain(t, v, "unrelated.txt", "x\n") // would be merged in and pushed
+	repo := v.e.repoDir(v.t)
+	before, err := git.Run(repo, "ls-remote", "origin", "refs/heads/smc/SA-1")
+	if err != nil || before == "" {
+		t.Fatalf("branch on origin: %q %v", before, err)
+	}
+	v.host.mergeableErr = errors.New("no network")
+	v.decide(state.CodeApproval, true, "")
+	s := v.advance(t, state.NeedsMe)
+	if s.StuckFrom != state.Merging || !strings.Contains(s.Reason, "check PR: no network") {
+		t.Fatalf("from %s, reason %q", s.StuckFrom, s.Reason)
+	}
+	if after, _ := git.Run(repo, "ls-remote", "origin", "refs/heads/smc/SA-1"); after != before {
+		t.Fatalf("pushed: %s → %s", before, after)
 	}
 }
 

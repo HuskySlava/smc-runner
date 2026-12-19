@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -31,7 +32,19 @@ type Global struct {
 		URL   string `yaml:"url"` // e.g. https://company.atlassian.net
 		Email string `yaml:"email"`
 	} `yaml:"jira"`
+	// Optional. The token comes only from the env var SMC_BITBUCKET_TOKEN.
+	Bitbucket struct {
+		Email string `yaml:"email"` // default: jira.email; read it with BitbucketEmail
+	} `yaml:"bitbucket"`
 	Projects []string `yaml:"projects"`
+}
+
+// BitbucketEmail is the Atlassian account that owns the Bitbucket token.
+func (g *Global) BitbucketEmail() string {
+	if e := strings.TrimSpace(g.Bitbucket.Email); e != "" {
+		return e
+	}
+	return strings.TrimSpace(g.Jira.Email)
 }
 
 // Step configures one AI step.

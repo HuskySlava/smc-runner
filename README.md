@@ -28,18 +28,49 @@ notifications:         # desktop notifications from `smc serve`
 jira:                  # see "Jira (optional)"
   url: https://company.atlassian.net
   email: me@company.com
+bitbucket:             # see "Bitbucket Cloud"
+  email: me@company.com   # default: jira.email
 projects:
   - /path/to/smart-assistant
 ```
 
 ### Jira (optional)
 
-For now this only lets you look up an issue from the terminal. Jira Cloud only.
+Lets a task link to a Jira issue, so the AI gets the issue's title and description. smc only reads Jira. Jira Cloud only.
 
 1. Create an API token at [id.atlassian.com](https://id.atlassian.com) > Security.
 2. Export it in the shell or service that runs smc: `export SMC_JIRA_TOKEN=...`. Don't put it in a config file; smc won't read it from there.
 3. Add the `jira:` block above to the global config, with the email of the account that owns the token.
 4. Test it: `smc jira CT-123` prints the issue, its link and the statuses it can move to. It changes nothing.
+
+Create a linked task from the project folder:
+
+```sh
+smc jira add CT-123 --repo backend   # writes .smc/tasks/CT-123.md
+```
+
+`--repo` can be left out if the project has one repo; `--project <dir>` picks another project folder. Or add `jira: CT-123` to the header of any task file. A linked task may have an empty body. If the body and the issue disagree, the AI is told that the task file wins.
+
+- **When it's read:** when planning starts. Every later step uses that saved copy.
+- **Edits in Jira:** smc looks again about every 5 minutes. If the title or description changed and the task isn't coded yet, it is re-planned; after that, the task page only shows a note. The page also shows the issue's status until the task is merged. (`smc run <project> <task>` reads the issue only when it plans.)
+- **Jira is down:** a task that isn't planned yet waits and tries again by itself. Planned tasks carry on with the saved copy.
+- **Anything you must fix** (no config, bad token, wrong key, no access): a task that isn't coded yet goes to "needs you" with the reason. Fix it, then retry. Changes to the `jira:` block work right away, but a new `SMC_JIRA_TOKEN` needs an smc restart before you retry.
+
+### Bitbucket Cloud
+
+For repos on bitbucket.org. Company-hosted Bitbucket isn't supported.
+
+1. At [id.atlassian.com](https://id.atlassian.com) > Security, create an **API token with scopes**, for the **Bitbucket** app, with these scopes:
+   - `read:repository:bitbucket`
+   - `read:pullrequest:bitbucket`
+   - `write:pullrequest:bitbucket`
+2. Export it in the shell or service that runs smc: `export SMC_BITBUCKET_TOKEN=...`. Don't put it in a config file; smc won't read it from there.
+3. Set the email of the account that owns the token in the `bitbucket:` block above. Without it, smc uses `jira.email`.
+4. Make sure `git push` works in the repo: git itself uses your own setup (SSH), not the token.
+5. Run `smc check <project>`. It checks that the repo and its PRs can be read. It can't test the write scope without changing something.
+6. Try it on a throwaway repo first, all the way through a merge.
+
+smc doesn't wait for Pipelines builds: only the checks in `project.yaml` run before the PR. If a merge rule of the repo blocks the merge, the task goes to "needs you" with the reason.
 
 ## A project
 
@@ -62,17 +93,18 @@ id: CT-1738
 title: Security
 repo: backend
 depends_on: [CT-1735]
+jira: CT-1738        # optional, see "Jira (optional)"
 ---
 Add rate limiting to the login endpoint…
 ```
 
-`smc init` also writes `.smc/GUIDE.md`: point an AI at it ("read .smc/GUIDE.md and set this project up with me") and it walks you through the config and the gantt. Run `smc check <project>` to validate. It also checks that each repo's code host is supported and that you are logged in to it.
+`smc init` also writes `.smc/GUIDE.md`: point an AI at it ("read .smc/GUIDE.md and set this project up with me") and it walks you through the config and the gantt. Run `smc check <project>` to validate. It also checks that each repo's code host is supported and that you are logged in to it (on Bitbucket, also that the repo can be read).
 
-Edit, add or remove task files any time. A plan that isn't coded yet is redone when its task or a blocker's plan changes.
+Edit, add or remove task files any time. A plan that isn't coded yet is redone when its task, its Jira issue or a blocker's plan changes.
 
 ### Code hosts
 
-The tool picks each repo's code host from its `origin` address, so one project can mix hosts. GitHub (github.com) works today. Bitbucket Cloud (bitbucket.org) is recognized but not supported yet: tasks on such a repo go to "needs you", and other repos carry on.
+The tool picks each repo's code host from its `origin` address, so one project can mix hosts. GitHub (github.com) and Bitbucket Cloud (bitbucket.org, see [its setup](#bitbucket-cloud)) are supported. Tasks on any other host go to "needs you", and other repos carry on.
 
 If `origin` uses an SSH alias, such as `git@work-github:me/repo.git`, or another address the tool doesn't know, name the host in `project.yaml`:
 
@@ -117,5 +149,5 @@ What already waits for you when smc starts is not repeated.
 
 - Plan and review steps can only read. The coding step can edit only inside its task's worktree, and can run only the repo's check commands.
 - `ANTHROPIC_API_KEY` is never passed to Claude Code, so work is billed to your subscription. A run stops if it starts using usage credits.
-- `SMC_JIRA_TOKEN` is never read from a file, and never passed to Claude Code or to the repo's checks.
+- `SMC_JIRA_TOKEN` and `SMC_BITBUCKET_TOKEN` are never read from a file, and never passed to Claude Code, the repo's checks, `git` (so its hooks don't see them) or `gh`.
 - The page listens on localhost only, and its forms need a per-run token.

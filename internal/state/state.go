@@ -49,6 +49,7 @@ type Task struct {
 	// What the current plan was made from; a change makes it stale.
 	TaskHash     string         `json:"task_hash,omitempty"`
 	BlockerPlans map[string]int `json:"blocker_plans,omitempty"` // blocker id → its plan version
+	Jira         *JiraIssue     `json:"jira,omitempty"`          // the copy every step uses; only planning sets it
 
 	CodeSession string `json:"code_session,omitempty"`
 	CodeRounds  int    `json:"code_rounds,omitempty"` // check failures + AI code review declines in a row
@@ -79,6 +80,26 @@ func (t *Task) PlanIsApproved() bool {
 		return true
 	}
 	return false
+}
+
+// JiraIssue is a saved copy of a Jira issue.
+type JiraIssue struct {
+	Key         string    `json:"key"` // as in the task file, even if Jira moved the issue
+	Title       string    `json:"title"`
+	Description string    `json:"description,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	ReadAt      time.Time `json:"read_at"`
+}
+
+// JiraCheck is the latest look at a task's Jira issue. It is stored apart
+// from Task, which a running step overwrites as a whole.
+type JiraCheck struct {
+	Key       string     `json:"key"`
+	At        time.Time  `json:"-"`               // when the read started; zero = check again now
+	Issue     *JiraIssue `json:"issue,omitempty"` // last good read of Key
+	Err       string     `json:"err,omitempty"`   // why the latest read failed
+	Temporary bool       `json:"temporary,omitempty"`
 }
 
 // Run is one AI step run, for logs and reports.
@@ -112,6 +133,18 @@ type Decision struct {
 	Message string
 }
 
+// Wait is a time a step could not go on (no free slot, usage limit).
+type Wait struct {
+	Why        string
+	Start, End time.Time // zero End = still waiting, or smc died while waiting
+}
+
+// Process is one run of smc on the project.
+type Process struct {
+	ID          int64
+	Start, Seen time.Time // Seen is kept fresh while it runs
+}
+
 type Store struct{ db *sql.DB }
 
 const schema = `
@@ -123,6 +156,10 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id TEXT, at TEXT, kind TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS decisions (task_id TEXT, gate TEXT, approve INTEGER, message TEXT, at TEXT,
 	PRIMARY KEY (task_id, gate));
+CREATE TABLE IF NOT EXISTS jira_checks (task_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
+	reset_at INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY, task_id TEXT, why TEXT, started_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS processes (id INTEGER PRIMARY KEY, started_at TEXT, seen_at TEXT);
 `
 
 // Open opens (and creates) the store. Safe to use from two processes at once
@@ -242,7 +279,16 @@ func (s *Store) HasDecision(taskID, gate string) (bool, error) {
 
 // Events returns the task's latest events, newest first.
 func (s *Store) Events(taskID string, limit int) ([]Event, error) {
-	rows, err := s.db.Query(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
+	return s.events(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
+}
+
+// AllEvents returns every event of the task, oldest first.
+func (s *Store) AllEvents(taskID string) ([]Event, error) {
+	return s.events(`SELECT at, kind, detail FROM events WHERE task_id = ? ORDER BY id`, taskID)
+}
+
+func (s *Store) events(query string, args ...any) ([]Event, error) {
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -271,4 +317,125 @@ func (s *Store) TakeDecision(taskID, gate string) (*Decision, error) {
 	return d, err
 }
 
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+// JiraCheck returns the latest look at the task's Jira issue, or an empty one.
+func (s *Store) JiraCheck(taskID string) (*JiraCheck, error) {
+	c := &JiraCheck{}
+	var at int64
+	var data string
+	err := s.db.QueryRow(`SELECT at, data FROM jira_checks WHERE task_id = ?`, taskID).Scan(&at, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if at != 0 {
+		c.At = time.Unix(0, at)
+	}
+	return c, json.Unmarshal([]byte(data), c)
+}
+
+// PutJiraCheck saves a look at the issue, unless a newer one is stored or the
+// read started before the last reset.
+func (s *Store) PutJiraCheck(taskID string, c *JiraCheck) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO jira_checks (task_id, at, data) VALUES (?,?,?)
+		ON CONFLICT(task_id) DO UPDATE SET at = excluded.at, data = excluded.data
+		WHERE excluded.at >= jira_checks.at AND excluded.at >= jira_checks.reset_at`,
+		taskID, c.At.UnixNano(), string(b))
+	return err
+}
+
+// ResetJiraCheck forgets the error and makes the next check due now. A read
+// that started before now can't bring the old error back.
+func (s *Store) ResetJiraCheck(taskID string, now time.Time) error {
+	_, err := s.db.Exec(`UPDATE jira_checks SET at = 0, reset_at = ?, data = json_remove(data, '$.err', '$.temporary')
+		WHERE task_id = ?`, now.UnixNano(), taskID)
+	return err
+}
+
+// StartWait records that a task started waiting and returns the wait's id.
+func (s *Store) StartWait(taskID, why string, at time.Time) (int64, error) {
+	return s.insert(`INSERT INTO waits (task_id, why, started_at) VALUES (?,?,?)`, taskID, why, stamp(at))
+}
+
+// EndWait records that the wait is over.
+func (s *Store) EndWait(id int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE waits SET ended_at = ? WHERE id = ?`, stamp(at), id)
+	return err
+}
+
+// DropWait forgets a wait too short to matter.
+func (s *Store) DropWait(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM waits WHERE id = ?`, id)
+	return err
+}
+
+// Waits returns a task's waits, oldest first.
+func (s *Store) Waits(taskID string) ([]Wait, error) {
+	rows, err := s.db.Query(`SELECT why, started_at, COALESCE(ended_at, '') FROM waits WHERE task_id = ? ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Wait
+	for rows.Next() {
+		var w Wait
+		var start, end string
+		if err := rows.Scan(&w.Why, &start, &end); err != nil {
+			return nil, err
+		}
+		w.Start, _ = time.Parse(time.RFC3339Nano, start)
+		w.End, _ = time.Parse(time.RFC3339Nano, end) // stays zero while open
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// StartProcess records that smc started running the project and returns the
+// process's id.
+func (s *Store) StartProcess(at time.Time) (int64, error) {
+	return s.insert(`INSERT INTO processes (started_at, seen_at) VALUES (?,?)`, stamp(at), stamp(at))
+}
+
+// SeenProcess records that the process was still running at the given time.
+func (s *Store) SeenProcess(id int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE processes SET seen_at = ? WHERE id = ?`, stamp(at), id)
+	return err
+}
+
+// Processes returns every run of smc on the project, oldest first.
+func (s *Store) Processes() ([]Process, error) {
+	rows, err := s.db.Query(`SELECT id, started_at, seen_at FROM processes ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Process
+	for rows.Next() {
+		var p Process
+		var start, seen string
+		if err := rows.Scan(&p.ID, &start, &seen); err != nil {
+			return nil, err
+		}
+		p.Start, _ = time.Parse(time.RFC3339Nano, start)
+		p.Seen, _ = time.Parse(time.RFC3339Nano, seen)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) insert(query string, args ...any) (int64, error) {
+	res, err := s.db.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func now() string { return stamp(time.Now()) }
+
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
