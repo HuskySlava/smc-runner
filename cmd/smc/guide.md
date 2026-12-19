@@ -36,7 +36,7 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 4. **Write `project.yaml`** (schema below).
 5. **Build the gantt.** Ask what the human wants built: a goal, a spec, or a list. Break it into tasks (rules below), then show the list as `ID · title · repo · after` and ask for changes before writing files.
 6. **Write the task files** and run `smc check` (below).
-7. **Tell the human how to start:** `smc add <project dir>` once, then `smc serve`, and open http://127.0.0.1:7777.
+7. **Tell the human how to start:** `smc add <project dir>` once, then `smc serve`, and open http://127.0.0.1:7777. A new project starts paused: they check the gantt on its page, then press **Start**. Nothing runs before that.
 
 ## Bitbucket setup
 

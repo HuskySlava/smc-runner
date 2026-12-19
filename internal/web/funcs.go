@@ -49,14 +49,22 @@ var funcs = template.FuncMap{
 			l = v.State.State
 		}
 		if v.Decision {
-			l += " · decided, picking up"
+			l += " · decided"
+			if !v.Paused {
+				l += ", picking up"
+			}
 		} else if (v.State.State == state.PlanApproval || v.State.State == state.CodeApproval) && !v.NeedsMe {
 			l = strings.Replace(l, "needs you", "auto-approving", 1)
 		}
 		if v.State.State == state.New && len(v.Blockers) > 0 {
 			l = "waits for blocker plans"
 		}
-		if v.JiraWait {
+		if v.Paused {
+			if v.State.State == state.PlanApproved {
+				l = "plan approved" // its blockers are merged
+			}
+			l += " · " + state.PausedByYou
+		} else if v.JiraWait {
 			l = "waits for Jira"
 		}
 		return l

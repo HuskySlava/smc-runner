@@ -139,6 +139,9 @@ func newEnv(t *testing.T, checks []string) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	if err := st.Resume(time.Now()); err != nil { // a new project starts paused
+		t.Fatal(err)
+	}
 
 	// Commits need an identity even on machines with no global git config.
 	t.Setenv("GIT_AUTHOR_NAME", "T")

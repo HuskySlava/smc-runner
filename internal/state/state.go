@@ -70,6 +70,8 @@ type Task struct {
 
 	ConflictTries int `json:"conflict_tries,omitempty"` // AI conflict resolutions since my last approval
 
+	MergeSummary string `json:"merge_summary,omitempty"` // commit summary of a merge that a pause held back
+
 	PRNumber int       `json:"pr_number,omitempty"`
 	PRURL    string    `json:"pr_url,omitempty"`
 	ReadyAt  time.Time `json:"ready_at,omitzero"` // PR marked ready; my comments after this are feedback
@@ -180,7 +182,16 @@ type Decision struct {
 	Message string
 }
 
-// Wait is a time a step could not go on (no free slot, usage limit).
+// PausedByYou is the Why of a wait for me to resume the project.
+const PausedByYou = "paused by you"
+
+// Pause says that the project starts nothing new.
+type Pause struct {
+	Since time.Time
+	New   bool // never started; else I paused it
+}
+
+// Wait is a time a step could not go on (no free slot, usage limit, pause).
 type Wait struct {
 	Why        string
 	Start, End time.Time // zero End = still waiting, or smc died while waiting
@@ -214,7 +225,8 @@ func (s *Store) changed(err error) error {
 // If the old data needs converting, do it in Open before the new version is
 // stamped. 0 is a database from before versioning; its format is 1.
 // 2 added the Jira issue copy and milestones to tasks.
-const DataVersion = 2
+// 3 added the pause, which an older smc would ignore.
+const DataVersion = 3
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -231,7 +243,15 @@ CREATE TABLE IF NOT EXISTS jira_moves (task_id TEXT, stage INTEGER, from_status 
 	done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, stage));
 CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY, task_id TEXT, why TEXT, started_at TEXT, ended_at TEXT);
 CREATE TABLE IF NOT EXISTS processes (id INTEGER PRIMARY KEY, started_at TEXT, seen_at TEXT);
+CREATE TABLE IF NOT EXISTS pause (id INTEGER PRIMARY KEY CHECK (id = 1), kind TEXT NOT NULL, since TEXT NOT NULL);
 `
+
+// Kinds in the pause table's only row.
+const (
+	pauseRunning = "running"
+	pauseNew     = "new" // not started yet
+	pauseMe      = "me"
+)
 
 // Open opens (and creates) the store. Safe to use from two processes at once
 // (the runner and an approve command). It refuses a database written by a
@@ -257,6 +277,12 @@ func prepare(db *sql.DB) error {
 		return fmt.Errorf("a newer smc wrote this data (version %d, this smc supports up to %d); install a newer smc", v, DataVersion)
 	}
 	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	// Only a project with no history starts paused. Decided once, here: a
+	// command such as `smc cancel` can save a task before the first run.
+	if _, err := db.Exec(`INSERT OR IGNORE INTO pause (id, kind, since)
+		SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM tasks) THEN ? ELSE ? END, ?`, pauseRunning, pauseNew, now()); err != nil {
 		return err
 	}
 	if v < DataVersion {
@@ -558,6 +584,55 @@ func (s *Store) Waits(taskID string) ([]Wait, error) {
 		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+// Paused returns the project's pause, or nil while it may start new work.
+func (s *Store) Paused() (*Pause, error) {
+	var kind, since string
+	if err := s.db.QueryRow(`SELECT kind, since FROM pause WHERE id = 1`).Scan(&kind, &since); err != nil {
+		return nil, fmt.Errorf("read the pause: %w", err)
+	}
+	if kind == pauseRunning {
+		return nil, nil
+	}
+	p := &Pause{New: kind == pauseNew}
+	p.Since, _ = time.Parse(time.RFC3339Nano, since)
+	return p, nil
+}
+
+// Pause stops new work until Resume. Pausing again keeps the first time.
+func (s *Store) Pause(at time.Time) error {
+	_, err := s.db.Exec(`UPDATE pause SET kind = ?, since = ? WHERE kind != ?`, pauseMe, stamp(at), pauseMe)
+	return s.changed(err)
+}
+
+// Resume lets work start, also for the first time, and ends the waits that
+// HoldPaused started.
+func (s *Store) Resume(at time.Time) error {
+	return s.changed(s.inTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE pause SET kind = ?, since = ? WHERE kind != ?`, pauseRunning, stamp(at), pauseRunning); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE waits SET ended_at = ? WHERE why = ? AND ended_at IS NULL`, stamp(at), PausedByYou)
+		return err
+	}))
+}
+
+// HoldPaused records that the task waits for me to resume the project, unless
+// it already does. One statement, so a Resume just before it can't leave a
+// wait open forever.
+func (s *Store) HoldPaused(taskID string, at time.Time) error {
+	res, err := s.db.Exec(`INSERT INTO waits (task_id, why, started_at) SELECT ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM pause WHERE kind != ?)
+		AND NOT EXISTS (SELECT 1 FROM waits WHERE task_id = ? AND why = ? AND ended_at IS NULL)`,
+		taskID, PausedByYou, stamp(at), pauseRunning, taskID, PausedByYou)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return s.changed(nil)
 }
 
 // StartProcess records that smc started running the project and returns the

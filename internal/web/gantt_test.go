@@ -111,6 +111,15 @@ func TestGanttStates(t *testing.T) {
 			icon: "wait", live: ganttLive{Style: "muted", Text: "waiting: Claude usage limit", Since: 5}},
 		{name: "Jira", view: with(view("A", state.Planning), func(v *scheduler.TaskView) { v.JiraWait = true }), phases: []pipeline.Phase{ph("plan", 5, open, "")},
 			icon: "wait", live: ganttLive{Style: "muted", Text: "waiting for Jira", Since: 5}},
+		{name: "paused", view: with(view("A", state.Checks), func(v *scheduler.TaskView) { v.Paused = true }),
+			phases: []pipeline.Phase{ph("tests", 1, 5, ""), ph("wait", 5, open, "paused by you")},
+			icon:   "wait", live: ganttLive{Style: "muted", Text: "paused by you", Since: 5}},
+		{name: "paused just now", view: with(view("A", state.Planning), func(v *scheduler.TaskView) { v.Paused, v.JiraWait = true, true }),
+			phases: []pipeline.Phase{ph("plan", 5, open, "")},
+			icon:   "wait", live: ganttLive{Style: "muted", Text: "paused by you"}},
+		{name: "paused at a decided gate", view: with(view("A", state.PlanApproval), func(v *scheduler.TaskView) { v.Paused, v.Decision = true, true }),
+			phases: []pipeline.Phase{ph("you", 1, 5, "plan"), ph("wait", 5, open, "paused by you")},
+			icon:   "wait", live: ganttLive{Style: "muted", Text: "paused by you", Since: 5}},
 		{name: "unreadable state", view: view("A", "error: disk"), icon: "bad", live: ganttLive{Style: "bad", Text: "error"}, reason: "error: disk"},
 		{name: "phase behind the state", view: view("A", state.Checks), phases: []pipeline.Phase{ph("code", 5, open, "fix round 1 of 3")},
 			icon: "run", live: ganttLive{Style: "run", Kind: "tests", Text: "tests"}},
@@ -170,6 +179,8 @@ func TestGanttBars(t *testing.T) {
 	decided.Decision = true
 	jira := view("A", state.Planning)
 	jira.JiraWait = true
+	pausedJira := jira
+	pausedJira.Paused = true
 	for _, tt := range []struct {
 		name   string
 		view   scheduler.TaskView
@@ -184,6 +195,7 @@ func TestGanttBars(t *testing.T) {
 		{"stuck", view("A", state.NeedsMe), false, []pipeline.Phase{ph("bad", 5, open, "why")}, "bad thick Stuck: why"},
 		{"waiting", view("A", state.Coding), false, []pipeline.Phase{ph("wait", 5, open, "Claude usage limit")}, "wait thin Waiting: Claude usage limit"},
 		{"Jira", jira, false, []pipeline.Phase{ph("plan", 1, 5, ""), ph("plan", 8, open, "")}, "plan thick Planning\nwait thin Waiting: for Jira"},
+		{"Jira, paused", pausedJira, false, []pipeline.Phase{ph("plan", 1, 5, ""), ph("wait", 5, open, "paused by you")}, "plan thick Planning\nwait thin Waiting: paused by you"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := bars(build(tt.view, tt.auto, nil, tt.phases...)); got != tt.want {

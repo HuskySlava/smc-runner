@@ -56,6 +56,8 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /projects", s.addProject)
 	mux.HandleFunc("GET /p/{proj}", s.project)
 	mux.HandleFunc("GET /p/{proj}/report", s.report)
+	mux.HandleFunc("POST /p/{proj}/pause", s.pause)
+	mux.HandleFunc("POST /p/{proj}/resume", s.resume)
 	mux.HandleFunc("GET /p/{proj}/t/{id}", s.task)
 	mux.HandleFunc("GET /p/{proj}/t/{id}/live", s.live)
 	mux.HandleFunc("GET /p/{proj}/t/{id}/plan/{file}", s.planFile)
@@ -183,19 +185,22 @@ type homeData struct {
 	Errors   map[string]string
 	Usage    usageData
 	Hits     []pipeline.LimitHit
+	Paused   bool // any project is
 }
 
 type projectSummary struct {
 	Name, Dir                     string
 	Total, Done, Running, NeedsMe int
 	LoadErr                       string
+	Pause                         *state.Pause // nil = not paused
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	var d homeData
 	for _, p := range s.Hub.Projects() {
 		snap := p.Snapshot()
-		sum := projectSummary{Name: snap.Name, Dir: snap.Dir, Total: len(snap.Tasks), Running: snap.Running, LoadErr: snap.LoadErr}
+		sum := projectSummary{Name: snap.Name, Dir: snap.Dir, Total: len(snap.Tasks), Running: snap.Running, LoadErr: snap.LoadErr, Pause: snap.Pause}
+		d.Paused = d.Paused || snap.Pause != nil
 		for _, v := range snap.Tasks {
 			if v.State.State == state.Done {
 				sum.Done++
@@ -270,11 +275,27 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 	d := projectData{Snap: snap, Approvals: "plan " + ap.Plan + ", code " + ap.Code, Counts: countTasks(snap.Tasks),
 		Gantt: buildGantt(snap.Name, snap.Tasks, tl, ap.Plan == "auto", ap.Code == "auto", now)}
 	d.Usage, _ = s.usage()
+	if b := pauseBanner(snap, now); b != nil {
+		b.Token = s.token
+		d.Banners = append(d.Banners, *b)
+	}
 	if b := limitBanner(snap.Tasks, now); b != nil {
 		d.Banners = append(d.Banners, *b)
 	}
 	pg.Data = d
 	s.render(w, r, "project.html", pg)
+}
+
+func (s *Server) pause(w http.ResponseWriter, r *http.Request) {
+	if p := s.projectOr404(w, r); p != nil {
+		back(w, r, "/p/"+p.Name, "", p.Pause()) // no flash: the banner says it
+	}
+}
+
+func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
+	if p := s.projectOr404(w, r); p != nil {
+		back(w, r, "/p/"+p.Name, "", p.Resume())
+	}
 }
 
 // ---- task ----

@@ -85,6 +85,57 @@ func (e *Engine) stepChanged() {
 	}
 }
 
+// ErrPaused means the project is paused: the task stopped before its next step
+// and goes on from the same state after Resume.
+var ErrPaused = errors.New("the project is paused")
+
+// pausePoll is how often a waiting task looks for a pause.
+const pausePoll = time.Second
+
+// checkPause returns ErrPaused while the project is paused. It reads the store
+// each time: the pause can come from another process.
+func (e *Engine) checkPause() error {
+	p, err := e.Store.Paused()
+	if err != nil {
+		return err
+	}
+	if p != nil {
+		return ErrPaused
+	}
+	return nil
+}
+
+// untilPaused returns a context for a wait, which also ends when the project
+// is paused. Pass the wait's error through pausedErr, then call stop.
+func (e *Engine) untilPaused(ctx context.Context) (_ context.Context, stop func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	go func() {
+		t := time.NewTicker(pausePoll)
+		defer t.Stop()
+		for {
+			// Another error doesn't end the wait: the check before the step returns it.
+			if errors.Is(e.checkPause(), ErrPaused) {
+				cancel(ErrPaused)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	return ctx, func() { cancel(nil) }
+}
+
+// pausedErr returns ErrPaused if err comes from a pause that ended ctx.
+func pausedErr(ctx context.Context, err error) error {
+	if err != nil && errors.Is(context.Cause(ctx), ErrPaused) {
+		return ErrPaused
+	}
+	return err
+}
+
 const verdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","decline"]},"summary":{"type":"string"},"comments":{"type":"array","items":{"type":"string"}}},"required":["verdict","summary","comments"]}`
 
 const summarySchema = `{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}`
@@ -103,7 +154,8 @@ func (e errStuck) Error() string { return e.reason }
 func stuck(format string, a ...any) error { return errStuck{fmt.Sprintf(format, a...)} }
 
 // Advance runs the task until it waits for me, needs me, or is done, and
-// returns its state. An error means the tool itself failed (store, ctx).
+// returns its state. ErrPaused means the project is paused; any other error,
+// that the tool itself failed (store, ctx).
 func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error) {
 	if e.Now == nil {
 		e.Now = time.Now
@@ -119,12 +171,21 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 		if err := ctx.Err(); err != nil {
 			return s, err
 		}
+		// Gates too: a decision stays in the store until Resume.
+		if err := e.checkPause(); err != nil {
+			return s, err // saved already
+		}
 		before := s.State
 		waiting, err := e.step(ctx, t, s)
 		var st errStuck
 		switch {
 		case errors.As(err, &st):
 			s.StuckFrom, s.State, s.Reason = s.State, state.NeedsMe, st.reason
+		case errors.Is(err, ErrPaused):
+			if err := e.Store.Put(s); err != nil {
+				return s, err
+			}
+			return s, ErrPaused
 		case err != nil:
 			return s, err
 		}
@@ -627,6 +688,11 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	lock, _ := e.mergeLocks.LoadOrStore(repo, &sync.Mutex{})
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
+	if err := e.checkPause(); err != nil { // the wait for the lock can be long
+		return err
+	}
+	summary := s.MergeSummary
+	s.MergeSummary = "" // used once; out of date after a catch-up
 
 	// Restart after the merge went through: just finish up.
 	_, status, err := host.Mergeable(repo, s.PRNumber)
@@ -651,26 +717,12 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	if !upToDate {
 		return e.catchUp(ctx, t, s)
 	}
-	sp, err := e.stepPrompt(config.StepCommitMessage, "commit-message.md")
-	if err != nil {
-		return err
+	if summary == "" {
+		if summary, err = e.commitSummary(ctx, t, s); err != nil {
+			return err
+		}
 	}
-	stat, _ := git.DiffStat(s.Worktree, e.Proj.BaseBranch)
-	st := e.stepCfg(config.StepCommitMessage, sp, s.Worktree)
-	st.Tools = []string{}
-	st.JSONSchema = summarySchema
-	st.Prompt = taskText(t, s) + "\n\nChanged files:\n" + stat
-	res, err := e.run(ctx, t.ID, config.StepCommitMessage, st)
-	if err != nil {
-		return err
-	}
-	var sum struct {
-		Summary string `json:"summary"`
-	}
-	if err := res.Decode(&sum); err != nil || strings.TrimSpace(sum.Summary) == "" {
-		return stuck("commit message step gave no summary: %v", err)
-	}
-	subject := CommitSubject(e.Proj.CommitFormat, t, sum.Summary)
+	subject := CommitSubject(e.Proj.CommitFormat, t, summary)
 
 	for i := range 5 {
 		ok, st, err := host.Mergeable(repo, s.PRNumber)
@@ -693,12 +745,40 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 			return err
 		}
 	}
+	if err := e.checkPause(); err != nil {
+		s.MergeSummary = summary
+		return err
+	}
 	if err := host.SquashMerge(repo, s.PRNumber, subject, ""); err != nil {
 		return stuck("merge (%s): %v", status, err)
 	}
 	e.say("%s: merged as %q", t.ID, subject)
 	e.cleanup(t, s)
 	return nil
+}
+
+// commitSummary runs the step that writes the {summary} of the merge commit.
+func (e *Engine) commitSummary(ctx context.Context, t *task.Task, s *state.Task) (string, error) {
+	sp, err := e.stepPrompt(config.StepCommitMessage, "commit-message.md")
+	if err != nil {
+		return "", err
+	}
+	stat, _ := git.DiffStat(s.Worktree, e.Proj.BaseBranch)
+	st := e.stepCfg(config.StepCommitMessage, sp, s.Worktree)
+	st.Tools = []string{}
+	st.JSONSchema = summarySchema
+	st.Prompt = taskText(t, s) + "\n\nChanged files:\n" + stat
+	res, err := e.run(ctx, t.ID, config.StepCommitMessage, st)
+	if err != nil {
+		return "", err
+	}
+	var sum struct {
+		Summary string `json:"summary"`
+	}
+	if err := res.Decode(&sum); err != nil || strings.TrimSpace(sum.Summary) == "" {
+		return "", stuck("commit message step gave no summary: %v", err)
+	}
+	return sum.Summary, nil
 }
 
 // cleanup removes the branch and worktree after the merge and marks done.
@@ -728,6 +808,8 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 		if err := git.Push(s.Worktree, s.Branch); err != nil {
 			return stuck("push: %v", err)
 		}
+		// Don't look at the pause here: after Resume the branch would be up to
+		// date and merge without these checks.
 		if ok, err := e.runChecks(t, s); !ok || err != nil {
 			return err // back to coding (or to me) with the failure
 		}
@@ -847,6 +929,10 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 		if err := e.acquire(ctx, id); err != nil {
 			return nil, err
 		}
+		if err := e.checkPause(); err != nil {
+			e.release()
+			return nil, err
+		}
 		e.say("%s: %s (%s)…", id, step, st.Model)
 		start := e.Now()
 		e.current.Store(id, Current{Step: step, LogPath: st.LogPath, Dir: st.Dir, Start: start})
@@ -907,7 +993,9 @@ func (e *Engine) pause(ctx context.Context, id string, until time.Time, why stri
 	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why})
 	defer e.startWait(id, waitUsage, until)()
 	e.Usage.enter(until.Add(time.Minute))
-	err := e.Sleep(ctx, until.Sub(e.Now())+time.Minute)
+	ctx, stop := e.untilPaused(ctx)
+	defer stop()
+	err := pausedErr(ctx, e.Sleep(ctx, until.Sub(e.Now())+time.Minute))
 	e.Usage.leave(err == nil)
 	return err
 }
@@ -960,12 +1048,14 @@ func (e *Engine) setWaiting(id string, w *Waiting) {
 // acquire takes a slot in every limiter, waiting for a free one.
 func (e *Engine) acquire(ctx context.Context, id string) error {
 	defer e.startWait(id, waitSlot, time.Time{})()
+	ctx, stop := e.untilPaused(ctx)
+	defer stop()
 	for i, l := range e.Slots {
 		if err := l.acquire(ctx); err != nil {
 			for _, held := range e.Slots[:i] {
 				held.release()
 			}
-			return err
+			return pausedErr(ctx, err)
 		}
 	}
 	return nil

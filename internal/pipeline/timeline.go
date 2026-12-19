@@ -92,13 +92,16 @@ func Phases(ev []state.Event, waits []state.Wait, blockers []Blocker, off []Gap,
 	for _, p := range walk(ev, blockers, codeFix) {
 		pieces := []Phase{p}
 		switch p.Kind {
-		case KindPlan, KindCode, KindReview, KindMerge:
+		case KindPlan, KindCode, KindTests, KindReview, KindMerge, KindYou, "":
 			pieces = cutWaits(p, waits, now)
 		}
 		for _, g := range off {
 			pieces = cutGap(pieces, g)
 		}
 		for _, c := range pieces {
+			if c.Kind == "" {
+				continue // see blockerWaits
+			}
 			// Auto approvals pass a gate in milliseconds, and cutting leaves slivers.
 			if c.End.Sub(c.Start) < minWait && (c != p || c.Kind == KindYou || c.Kind == KindWait) {
 				continue
@@ -207,7 +210,8 @@ func retryState(st, reason string) string {
 }
 
 // blockerWaits splits the time after the plan's approval at each merge, so
-// every note names only the blockers still missing. No blockers, no wait.
+// every note names only the blockers still missing. The time after the last
+// merge gets no kind: only a pause in it is shown.
 func blockerWaits(p Phase, blockers []Blocker) []Phase {
 	var out []Phase
 	for from := p.Start; from.Before(p.End); {
@@ -224,6 +228,7 @@ func blockerWaits(p Phase, blockers []Blocker) []Phase {
 			}
 		}
 		if len(ids) == 0 {
+			out = append(out, Phase{Start: from, End: p.End})
 			break
 		}
 		out = append(out, Phase{Kind: KindWait, Start: from, End: to, Note: "for " + strings.Join(ids, ", ") + " to merge"})
@@ -233,7 +238,8 @@ func blockerWaits(p Phase, blockers []Blocker) []Phase {
 }
 
 // endWaits gives every open wait an end. One left open by a crash ends when
-// smc went off, or at the latest when the task waits again.
+// smc went off, or at the latest when the task waits again. A pause goes on
+// while smc is off.
 func endWaits(waits []state.Wait, off []Gap) []state.Wait {
 	waits = append([]state.Wait(nil), waits...)
 	for i := range waits {
@@ -244,6 +250,9 @@ func endWaits(waits []state.Wait, off []Gap) []state.Wait {
 		w.End = forever
 		if i+1 < len(waits) {
 			w.End = waits[i+1].Start
+		}
+		if w.Why == state.PausedByYou {
+			continue
 		}
 		for _, g := range off {
 			if !orForever(g.End).After(w.Start) {
@@ -258,11 +267,15 @@ func endWaits(waits []state.Wait, off []Gap) []state.Wait {
 	return waits
 }
 
-// cutWaits splits a step around the waits that started in it.
+// cutWaits splits a step around the waits that started in it, and a pause that
+// was on already.
 func cutWaits(p Phase, waits []state.Wait, now time.Time) []Phase {
 	var out []Phase
 	rest := p
 	for _, w := range waits {
+		if w.Why == state.PausedByYou && w.Start.Before(rest.Start) && rest.Start.Before(w.End) {
+			w.Start = rest.Start // re-planned while held, say
+		}
 		if w.Start.Before(rest.Start) || !w.Start.Before(p.End) {
 			continue
 		}

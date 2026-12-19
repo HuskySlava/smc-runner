@@ -47,8 +47,10 @@ const usage = `smc - run coding tasks through Claude Code
   smc check   <project-dir>             validate project.yaml, repos, code hosts and task files
   smc show    <project-dir> <task-id>   one task: state, PR, plan, runs
   smc run     <project-dir> [task-id]   run the whole gantt (or one task); waits at approvals
+  smc pause   <project-dir>             start nothing new; running steps finish
+  smc resume  <project-dir>             continue after a pause, or start a new project
   smc serve   [-addr host:port]         run every project in the global config, with the web page
-  smc add     <project-dir>             add a project to the global config
+  smc add     <project-dir>             add a project to the global config; a new one starts paused
   smc approve <project-dir> <task-id>   approve the plan or the PR it waits on
   smc decline [-m msg] <project-dir> <task-id>
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
@@ -101,20 +103,11 @@ func main() {
 	case "serve":
 		err = need(args, 0, func() error { return serve(*cfgPath, *addr) })
 	case "add":
-		err = need(args, 1, func() error {
-			abs, err := filepath.Abs(args[0])
-			if err != nil {
-				return err
-			}
-			if _, err := config.LoadProject(abs); err != nil {
-				return err
-			}
-			if err := config.AddProject(*cfgPath, abs); err != nil {
-				return err
-			}
-			fmt.Printf("added %s to %s\n", abs, *cfgPath)
-			return nil
-		})
+		err = need(args, 1, func() error { return add(os.Stdout, *cfgPath, args[0]) })
+	case "pause":
+		err = need(args, 1, func() error { return pause(os.Stdout, args[0]) })
+	case "resume":
+		err = need(args, 1, func() error { return resume(os.Stdout, args[0]) })
 	case "approve":
 		err = need(args, 2, func() error { return decide(args[0], args[1], true, "") })
 	case "decline":
@@ -278,6 +271,9 @@ func run(cfgPath, dir, id string) error {
 	if t == nil {
 		return fmt.Errorf("no task %s in %s", id, filepath.Join(config.SMCDir(sp.Dir()), "tasks"))
 	}
+	if ok, err := mayRun(os.Stdout, sp.Store, dir); !ok {
+		return err
+	}
 	defer sp.Track()()
 	p := &project{cfg: sp.Cfg, store: sp.Store}
 	e := sp.Engine
@@ -291,6 +287,12 @@ func run(cfgPath, dir, id string) error {
 		if errors.Is(err, context.Canceled) {
 			fmt.Println("\nstopped; run again to continue")
 			return nil
+		}
+		if errors.Is(err, pipeline.ErrPaused) {
+			if ok, err := mayRun(os.Stdout, sp.Store, dir); !ok {
+				return err
+			}
+			continue // resumed just now
 		}
 		if err != nil {
 			return err
@@ -348,6 +350,88 @@ func run(cfgPath, dir, id string) error {
 	}
 }
 
+// mayRun starts a new project, because I asked to run it. If I paused the
+// project, it says so and returns false.
+func mayRun(out io.Writer, st *state.Store, dir string) (bool, error) {
+	p, err := st.Paused()
+	if err != nil {
+		return false, err
+	}
+	if p == nil {
+		return true, nil
+	}
+	if p.New {
+		err := st.Resume(time.Now())
+		return err == nil, err
+	}
+	fmt.Fprintln(out, pauseText(p, dir))
+	return false, nil
+}
+
+// pauseText says why the project starts nothing and how to go on.
+func pauseText(p *state.Pause, dir string) string {
+	if p.New {
+		return fmt.Sprintf("not started yet: press Start on its page, or run `smc resume %s`", dir)
+	}
+	return fmt.Sprintf("paused by you since %s; `smc resume %s` continues", p.Since.Local().Format("Jan 2 15:04"), dir)
+}
+
+// add saves the project in the global config. A new one waits for Start, so
+// its problems are shown already now.
+func add(out io.Writer, cfgPath, dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	p, err := openProject(abs)
+	if err != nil {
+		return err
+	}
+	defer p.store.Close()
+	hold, err := p.store.Paused()
+	if err != nil {
+		return err
+	}
+	if err := config.AddProject(cfgPath, abs); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "added %s to %s\n", abs, cfgPath)
+	if hold == nil || !hold.New {
+		return nil
+	}
+	fmt.Fprintf(out, "it starts paused: check its gantt, then press Start on its page, or run `smc resume %s`\n", abs)
+	for _, line := range problems(p.cfg, p.tasks) {
+		fmt.Fprintln(out, "  problem:", line)
+	}
+	return nil
+}
+
+func pause(out io.Writer, dir string) error {
+	p, err := openProject(dir)
+	if err != nil {
+		return err
+	}
+	defer p.store.Close()
+	if err := p.store.Pause(time.Now()); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "paused: running steps finish, nothing new starts; `smc resume %s` continues\n", dir)
+	return nil
+}
+
+func resume(out io.Writer, dir string) error {
+	p, err := openProject(dir)
+	if err != nil {
+		return err
+	}
+	defer p.store.Close()
+	if err := p.store.Resume(time.Now()); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "resumed (a running `smc serve` or `smc run` picks it up)")
+	return nil
+}
+
 // moveJira keeps moving linked Jira issues in the background, until stop. Then
 // it tries once more, so the move after the merge isn't missed.
 func moveJira(ctx context.Context, sp *scheduler.Project) (stop func()) {
@@ -386,6 +470,9 @@ func runProject(cfgPath, dir string) error {
 		return err
 	}
 	defer p.Close()
+	if ok, err := mayRun(os.Stdout, p.Store, dir); !ok {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -503,6 +590,13 @@ func status(dir string) error {
 		return err
 	}
 	defer p.store.Close()
+	hold, err := p.store.Paused()
+	if err != nil {
+		return err
+	}
+	if hold != nil {
+		fmt.Println(pauseText(hold, dir))
+	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "TASK\tREPO\tSTATE\tPR\tNOTE")
 	for _, t := range p.tasks {
@@ -513,6 +607,16 @@ func status(dir string) error {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.ID, t.Repo, s.State, s.PRURL, s.Reason)
 	}
 	return w.Flush()
+}
+
+// problems lists why tasks can't be scheduled, as "id: reason".
+func problems(cfg *config.Project, tasks []*task.Task) []string {
+	probs := scheduler.Problems(cfg, tasks)
+	var out []string
+	for _, id := range slices.Sorted(maps.Keys(probs)) {
+		out = append(out, id+": "+probs[id])
+	}
+	return out
 }
 
 // check validates a project without touching its state, for setup.
@@ -569,15 +673,7 @@ func check(dir string, hosts codehost.Hosts) error {
 			bad = append(bad, e)
 		}
 	}
-	probs := scheduler.Problems(cfg, tasks)
-	ids := make([]string, 0, len(probs))
-	for id := range probs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		bad = append(bad, id+": "+probs[id])
-	}
+	bad = append(bad, problems(cfg, tasks)...)
 	if len(bad) > 0 {
 		return fmt.Errorf("%d problem(s):\n  %s", len(bad), strings.Join(bad, "\n  "))
 	}

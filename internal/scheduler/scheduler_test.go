@@ -95,7 +95,22 @@ func (h *fakeHost) SquashMerge(dir string, n int, _, _ string) error {
 	return err
 }
 
+// newProject makes a started project; newUnstarted one that waits for Start.
 func newProject(t *testing.T, approvals string, tasks map[string]string) (string, *fakeClaude, Shared) {
+	t.Helper()
+	proj, fc, sh := newUnstarted(t, approvals, tasks)
+	st, err := state.Open(filepath.Join(config.SMCDir(proj), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Resume(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return proj, fc, sh
+}
+
+func newUnstarted(t *testing.T, approvals string, tasks map[string]string) (string, *fakeClaude, Shared) {
 	t.Helper()
 	proj := filepath.Join(t.TempDir(), "proj")
 	t.Setenv("GIT_AUTHOR_NAME", "T")

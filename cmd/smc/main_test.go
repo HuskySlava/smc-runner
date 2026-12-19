@@ -231,6 +231,68 @@ func TestRunMovesJiraBeforeItEnds(t *testing.T) {
 	}
 }
 
+func TestPauseCommands(t *testing.T) {
+	dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
+	st, err := state.Open(filepath.Join(config.SMCDir(dir), "state.db")) // as `smc serve` has it
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	run := func(want bool, text string) {
+		t.Helper()
+		var out bytes.Buffer
+		ok, err := mayRun(&out, st, dir)
+		if err != nil || ok != want || !strings.Contains(out.String(), text) || (out.Len() > 0) == want {
+			t.Fatalf("mayRun = %v %v, printed %q; want %v, %q", ok, err, out.String(), want, text)
+		}
+	}
+	twice := func(cmd func(io.Writer, string) error) {
+		t.Helper()
+		for range 2 {
+			if err := cmd(io.Discard, dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	run(true, "") // new: running it starts it
+	if p, err := st.Paused(); p != nil || err != nil {
+		t.Fatalf("still paused: %+v %v", p, err)
+	}
+	run(true, "")
+	twice(pause)
+	run(false, "smc resume "+dir)
+	run(false, "paused by you since")
+	twice(resume)
+	run(true, "")
+}
+
+func TestAddNewProject(t *testing.T) {
+	dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
+	os.WriteFile(filepath.Join(config.SMCDir(dir), "tasks", "A.md"), []byte("---\nid: A\ntitle: T\nrepo: app\ndepends_on: [X]\n---\nbody\n"), 0o644)
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	var out bytes.Buffer
+	if err := add(&out, cfg, dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"added " + dir, "starts paused", "A: depends on unknown task X"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, out.String())
+		}
+	}
+	if g, err := config.LoadGlobal(cfg); err != nil || len(g.Projects) != 1 || g.Projects[0] != dir {
+		t.Fatalf("config: %+v %v", g, err)
+	}
+
+	if err := resume(io.Discard, dir); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := add(&out, cfg, dir); err != nil || strings.Contains(out.String(), "paused") {
+		t.Fatalf("a started project: %v\n%s", err, out.String())
+	}
+}
+
 func TestJiraAdd(t *testing.T) {
 	for _, title := range []string{
 		`Fix: "quotes" & 'colons': #1 --- \ é`, "yes", "123", "- [x] {a}\n---\nrepo: evil", "  spaces  ", "🚀 %d | > *", strings.Repeat("long title ", 40),
