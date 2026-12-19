@@ -283,6 +283,30 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.Done)
 }
 
+func TestLogThinking(t *testing.T) {
+	_, h, hub := setup(t)
+	logDir := pipeline.LogDir(hub.Project("shop").Dir(), "A")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := thinkingLine("") + thinkingLine("Maybe <b>bold</b> "+strings.Repeat("hmm ", 1200)+"the-very-end")
+	if err := os.WriteFile(filepath.Join(logDir, "98-code.jsonl"), []byte(log), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, body := get(t, h, "/p/shop/t/A/log/98-code.jsonl")
+	for _, want := range []string{`<div class="e-title">thinking</div>`, "&lt;b&gt;bold&lt;/b&gt;", "the-very-end"} {
+		if code != 200 || !strings.Contains(body, want) {
+			t.Fatalf("missing %q (%d):\n%s", want, code, body)
+		}
+	}
+	if n := strings.Count(body, `class="e-thinking"`); n != 1 {
+		t.Fatalf("%d thinking entries, want 1:\n%s", n, body)
+	}
+	if strings.Contains(body, "<b>bold") || strings.Contains(body, "sig-secret") {
+		t.Fatalf("not escaped, or shows a signature:\n%s", body)
+	}
+}
+
 func TestProjectPage(t *testing.T) {
 	s, h, hub := setup(t)
 

@@ -131,7 +131,7 @@ func parseTail(buf []byte, start int64) []tailEntry {
 
 // shown reports whether the live log has a line for e.
 func shown(e logEntry) bool {
-	return e.Kind == "tool" || e.Kind == "text" || e.Kind == "error"
+	return e.Kind == "tool" || e.Kind == "text" || e.Kind == "thinking" || e.Kind == "error"
 }
 
 // liveText says in one short line what e does. dir is the step's folder. ok is
@@ -145,6 +145,8 @@ func liveText(e logEntry, dir string) (text string, ok bool) {
 		text = toolText(e, dir)
 	case "text":
 		text = "says: " + e.Body
+	case "thinking":
+		text = "thinks: " + e.Body
 	case "error":
 		switch {
 		case e.Body == "":

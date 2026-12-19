@@ -28,6 +28,10 @@ func textLine(text string) string {
 	return logLine("assistant", map[string]any{"type": "text", "text": text})
 }
 
+func thinkingLine(text string) string {
+	return logLine("assistant", map[string]any{"type": "thinking", "thinking": text, "signature": "sig-secret"})
+}
+
 func resultLine(text string, isError bool) string {
 	return logLine("user", map[string]any{"type": "tool_result", "content": text, "is_error": isError})
 }
@@ -49,6 +53,8 @@ func TestLiveText(t *testing.T) {
 		{"other tool", toolLine("WebFetch", in{"url": "https://example.com"}), "WebFetch"},
 		{"text", textLine("The tests pass,\nnow the README"), "says: The tests pass, now the README"},
 		{"long text", textLine(strings.Repeat("ż", 200)), "says: " + strings.Repeat("ż", 154) + "…"},
+		{"thinking", thinkingLine("The test is wrong,\n\nnot the code"), "thinks: The test is wrong, not the code"},
+		{"long thinking", thinkingLine(strings.Repeat("ż", 200)), "thinks: " + strings.Repeat("ż", 152) + "…"},
 		{"error", resultLine("no such file", true), "error: no such file"},
 		{"empty error", resultLine("", true), "error: result"},
 		{"retry", `{"type":"system","subtype":"api_retry","attempt":2,"error":"overloaded"}`, "error: API retry 2: overloaded"},
@@ -65,6 +71,18 @@ func TestLiveText(t *testing.T) {
 				t.Fatalf("got %q %v, want %q", got, ok, tt.want)
 			}
 		})
+	}
+}
+
+func TestEmptyThinking(t *testing.T) {
+	for _, text := range []string{"", " \n\t"} {
+		if got := parseLine([]byte(thinkingLine(text))); len(got) != 0 {
+			t.Errorf("thinking %q: %+v", text, got)
+		}
+	}
+	line := `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"sig-secret"},{"type":"text","text":"hi"}]}}`
+	if got := parseLine([]byte(line)); len(got) != 1 || got[0].Kind != "text" || got[0].Body != "hi" {
+		t.Errorf("empty thinking, then text: %+v", got)
 	}
 }
 
@@ -164,7 +182,8 @@ type liveClaude struct {
 
 func (c *liveClaude) Run(ctx context.Context, st claude.Step) (*claude.Result, error) {
 	log := toolLine("Read", map[string]any{"file_path": filepath.Join(st.Dir, "<script>.go")}) +
-		textLine("<script>alert(1)</script>") + resultLine("secret result", false) + resultLine("denied", true)
+		textLine("<script>alert(1)</script>") + resultLine("secret result", false) + resultLine("denied", true) +
+		thinkingLine("<script>hmm</script>") + thinkingLine("")
 	if err := os.WriteFile(st.LogPath, []byte(log), 0o644); err != nil {
 		return nil, err
 	}
@@ -200,6 +219,7 @@ func TestLiveOnTaskPage(t *testing.T) {
 			for _, want := range []string{
 				"Now: " + step + " · running for", `data-file="` + file + `"`, `href="/p/shop/t/A/log/` + file + `"`, `data-key="0.0"`,
 				"<span>reads &lt;script&gt;.go</span>", "<span>says: &lt;script&gt;alert(1)&lt;/script&gt;</span>", "<span>error: denied</span>",
+				"<span>thinks: &lt;script&gt;hmm&lt;/script&gt;</span>",
 			} {
 				if code != 200 || !strings.Contains(body, want) {
 					t.Fatalf("%s %s: missing %q (%d):\n%s", step, path, want, code, body)
@@ -207,6 +227,9 @@ func TestLiveOnTaskPage(t *testing.T) {
 			}
 			if strings.Contains(body, "<script>") || strings.Contains(body, "secret result") {
 				t.Fatalf("%s %s: not escaped, or shows a result:\n%s", step, path, body)
+			}
+			if strings.Count(body, "thinks:") != 1 || strings.Contains(body, "sig-secret") {
+				t.Fatalf("%s %s: shows empty thinking, or a signature:\n%s", step, path, body)
 			}
 		}
 		cl.finish <- struct{}{}

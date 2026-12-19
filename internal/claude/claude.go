@@ -51,6 +51,9 @@ func (s Step) Args() []string {
 	}
 	// Nobody can answer a prompt in an unattended run: deny instead of hang.
 	a = append(a, "--permission-mode", mode, "--permission-prompts", "none")
+	// Without this, recent models log empty thinking. It is documented only for
+	// interactive sessions, so the logs must also work without summaries.
+	a = append(a, "--settings", `{"showThinkingSummaries":true}`)
 	if s.Model != "" {
 		a = append(a, "--model", s.Model)
 	}

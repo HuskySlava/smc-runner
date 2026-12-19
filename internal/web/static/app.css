@@ -97,6 +97,8 @@ pre.log, pre.doc { background: var(--card); border: 1px solid var(--line); borde
 .e-error { border-left-color: var(--bad) !important; }
 .e-info { border-left-color: var(--ok) !important; }
 .e-result pre { color: var(--muted); }
+.e-thinking { color: var(--muted); border-left-style: dashed !important; }
+.e-thinking pre { font-style: italic; }
 .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
 .stats div { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; }
 .stats b { font-size: 20px; }
