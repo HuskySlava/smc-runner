@@ -4,6 +4,7 @@ package github
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,20 +23,31 @@ type GH struct {
 	Bin string // default "gh"
 }
 
+// timeout ends a gh command that hangs: the task would never move again.
+// Overridable in tests.
+var timeout = 2 * time.Minute
+
 func (g GH) run(dir, stdin string, args ...string) (string, error) {
 	bin := g.Bin
 	if bin == "" {
 		bin = "gh"
 	}
-	cmd := exec.Command(bin, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = secret.Strip(cmd.Environ()) // gh has its own login
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		err = fmt.Errorf("no answer in %s, stopped", timeout)
+	}
+	if err != nil {
 		return "", &ghError{args: args, err: err, said: strings.TrimSpace(errb.String())}
 	}
 	return strings.TrimSpace(out.String()), nil

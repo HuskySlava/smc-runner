@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"smc-runner/internal/secret"
 )
@@ -104,6 +105,17 @@ func TestHooksDontGetSecrets(t *testing.T) {
 	}
 	if strings.Contains(string(b), "tok-should-not-leak") {
 		t.Fatalf("token reached the hook:\n%s", b)
+	}
+}
+
+func TestHangingGitIsStopped(t *testing.T) {
+	old := timeout
+	timeout = 300 * time.Millisecond
+	defer func() { timeout = old }()
+	start := time.Now()
+	_, err := Run(t.TempDir(), "-c", "alias.hang=!sleep 20", "hang")
+	if err == nil || !strings.Contains(err.Error(), "no answer") || time.Since(start) > 10*time.Second {
+		t.Fatalf("err %v after %s", err, time.Since(start))
 	}
 }
 

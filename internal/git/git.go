@@ -4,11 +4,13 @@ package git
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"smc-runner/internal/secret"
 )
@@ -35,15 +37,28 @@ func lockRepo(dir string) (unlock func(), err error) {
 	return m.(*sync.Mutex).Unlock, nil
 }
 
+// timeout ends a git command that hangs (a dead network, a question nobody
+// can answer): it would hold the repo's lock, and every task of the repo with
+// it. Overridable in tests.
+var timeout = 10 * time.Minute
+
 // Run runs git in dir and returns trimmed stdout.
 func Run(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	// Git hooks are repo code: keep smc's tokens from them.
-	cmd.Env = secret.Strip(cmd.Environ())
+	cmd.WaitDelay = 5 * time.Second // what git started (ssh, a hook) may hold the output open
+	// Git hooks are repo code: keep smc's tokens from them. Nobody is there to
+	// type a password either: fail instead of asking.
+	cmd.Env = append(secret.Strip(cmd.Environ()), "GIT_TERMINAL_PROMPT=0")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("git %s: no answer in %s, stopped", strings.Join(args, " "), timeout)
+	}
+	if err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil

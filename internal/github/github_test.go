@@ -136,6 +136,22 @@ esac
 	}
 }
 
+func TestHangingGHIsStopped(t *testing.T) {
+	old := timeout
+	timeout = 300 * time.Millisecond
+	defer func() { timeout = old }()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "gh")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 20\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err := GH{Bin: bin}.MarkReady(dir, 1)
+	if err == nil || !strings.Contains(err.Error(), "no answer") || time.Since(start) > 10*time.Second {
+		t.Fatalf("err %v after %s", err, time.Since(start))
+	}
+}
+
 func TestCreateDraftPRReusesExisting(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh
