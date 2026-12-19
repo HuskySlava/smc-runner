@@ -68,7 +68,7 @@ type Task struct {
 	HumanPlanNotes []string `json:"human_plan_notes,omitempty"`
 	HumanCodeNotes []string `json:"human_code_notes,omitempty"`
 
-	ConflictTries int `json:"conflict_tries,omitempty"` // AI conflict resolutions since my last approval
+	ConflictTries int `json:"conflict_tries,omitempty"` // AI conflict resolutions since my last approval or retry
 
 	MergeSummary string `json:"merge_summary,omitempty"` // commit summary of a merge that a pause held back
 

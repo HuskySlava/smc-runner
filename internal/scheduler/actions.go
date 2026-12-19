@@ -58,7 +58,7 @@ func (p *Project) Retry(id, hint string) error {
 	if s.State != state.NeedsMe {
 		return fmt.Errorf("%s is %s, not stuck", id, s.State)
 	}
-	s.State, s.Reason, s.PlanRounds, s.CodeRounds = s.StuckFrom, "", 0, 0
+	s.State, s.Reason, s.PlanRounds, s.CodeRounds, s.ConflictTries = s.StuckFrom, "", 0, 0, 0
 	if s.State == "" {
 		s.State = state.New
 	}

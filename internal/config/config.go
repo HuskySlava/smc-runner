@@ -76,6 +76,7 @@ type Project struct {
 	Retries struct {
 		PlanReview int `yaml:"plan_review"` // default 3
 		CodeFix    int `yaml:"code_fix"`    // default 3
+		Conflicts  int `yaml:"conflicts"`   // default 3
 	} `yaml:"retries"`
 	MaxParallel int `yaml:"max_parallel"` // 0 = only the global limit
 	// Where a task's linked Jira issue goes as the task moves; Off = don't move.
@@ -172,6 +173,9 @@ func LoadProject(dir string) (*Project, error) {
 	}
 	if p.Retries.CodeFix <= 0 {
 		p.Retries.CodeFix = 3
+	}
+	if p.Retries.Conflicts <= 0 {
+		p.Retries.Conflicts = 3
 	}
 	p.Jira.StartStatus = jiraStatus(p.Jira.StartStatus, "In Progress")
 	p.Jira.ReviewStatus = jiraStatus(p.Jira.ReviewStatus, "In Review")

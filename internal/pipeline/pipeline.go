@@ -717,6 +717,7 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	if !upToDate {
 		return e.catchUp(ctx, t, s)
 	}
+	s.Feedback = "" // a hint about a conflict that is gone
 	if summary == "" {
 		if summary, err = e.commitSummary(ctx, t, s); err != nil {
 			return err
@@ -797,7 +798,8 @@ func (e *Engine) cleanup(t *task.Task, s *state.Task) {
 
 // catchUp merges the latest main into the task branch after another task
 // merged. Clean: push, re-run the checks, and keep my approval. Conflicts:
-// the AI resolves them once, then checks, AI review and my approval run again.
+// the AI resolves them, up to retries.conflicts times since my last approval
+// or retry, then checks, AI review and my approval run again.
 func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error {
 	files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)
 	if err != nil {
@@ -805,6 +807,7 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 	}
 	if len(files) == 0 {
 		e.say("%s: %s moved on; merged it in cleanly", t.ID, e.Proj.BaseBranch)
+		s.Feedback = "" // a hint about a conflict that is gone
 		if err := git.Push(s.Worktree, s.Branch); err != nil {
 			return stuck("push: %v", err)
 		}
@@ -816,9 +819,10 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 		return nil // still Merging; the next pass merges
 	}
 
-	if s.ConflictTries >= 1 {
+	if s.ConflictTries >= e.Proj.Retries.Conflicts {
 		git.AbortMerge(s.Worktree)
-		return stuck("merge conflict with %s in %s; the AI already resolved conflicts once since your approval", e.Proj.BaseBranch, strings.Join(files, ", "))
+		return stuck("merge conflict with %s in %s; the AI already used all %d conflict tries (retries.conflicts) since you last approved or retried",
+			e.Proj.BaseBranch, strings.Join(files, ", "), e.Proj.Retries.Conflicts)
 	}
 	e.say("%s: conflicts with %s in %s; asking the AI to resolve", t.ID, e.Proj.BaseBranch, strings.Join(files, ", "))
 	sp, err := e.stepPrompt(config.StepCode, "code.md")
@@ -831,13 +835,17 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 	st.PermissionMode = "acceptEdits"
 	st.AllowedTools = append(st.AllowedTools, "Bash(git status)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)")
 	st.Resume = s.CodeSession
-	st.Prompt = fmt.Sprintf("Another task was merged into %s first. Merging %s into this branch gave conflicts in:\n- %s\n\n"+
+	if s.Feedback != "" && s.FeedbackFromHuman {
+		st.Prompt = humanOverride + "The human wrote this about the conflicts:\n\n" + s.Feedback + "\n\n"
+	}
+	st.Prompt += fmt.Sprintf("Another task was merged into %s first. Merging %s into this branch gave conflicts in:\n- %s\n\n"+
 		"Resolve every conflict so both changes work together, and remove all conflict markers. Do not run git commands that change state (no add, commit, merge or rebase): the tool finishes the merge.",
 		e.Proj.BaseBranch, e.Proj.BaseBranch, strings.Join(files, "\n- "))
 	if _, err := e.run(ctx, t.ID, "resolve", st); err != nil {
 		git.AbortMerge(s.Worktree)
 		return err
 	}
+	s.Feedback = "" // used; a later fix round must not see it
 	if bad := git.HasConflictMarkers(s.Worktree, files); len(bad) > 0 {
 		git.AbortMerge(s.Worktree)
 		return stuck("conflict markers left in %s", strings.Join(bad, ", "))

@@ -36,6 +36,26 @@ func TestLoadProjectDefaults(t *testing.T) {
 	}
 }
 
+func TestConflictLimit(t *testing.T) {
+	for _, c := range []struct {
+		yaml string
+		want int
+	}{
+		{"", 3},
+		{"retries: {conflicts: 5}\n", 5},
+		{"retries: {conflicts: 0}\n", 3},
+		{"retries: {conflicts: -1}\n", 3},
+	} {
+		p, err := LoadProject(writeProject(t, "repos: {}\n"+c.yaml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Retries.Conflicts != c.want {
+			t.Errorf("%q: got %d, want %d", c.yaml, p.Retries.Conflicts, c.want)
+		}
+	}
+}
+
 func TestLoadProjectErrors(t *testing.T) {
 	for _, y := range []string{"steps:\n  bogus: {}\n", "approvals:\n  plan: maybe\n", "repos: [\n"} {
 		if _, err := LoadProject(writeProject(t, y)); err == nil {

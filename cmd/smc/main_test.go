@@ -267,6 +267,25 @@ func TestPauseCommands(t *testing.T) {
 	run(true, "")
 }
 
+func TestRetryResetsConflictTries(t *testing.T) {
+	dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
+	st, err := state.Open(filepath.Join(config.SMCDir(dir), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Put(&state.Task{ID: "A", State: state.NeedsMe, StuckFrom: state.Merging, Reason: "x", ConflictTries: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry(dir, "A", "keep both"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := st.Get("A")
+	if err != nil || s.State != state.Merging || s.ConflictTries != 0 || !strings.Contains(s.Feedback, "keep both") || !s.FeedbackFromHuman {
+		t.Fatalf("retry: %+v %v", s, err)
+	}
+}
+
 func TestAddNewProject(t *testing.T) {
 	dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
 	os.WriteFile(filepath.Join(config.SMCDir(dir), "tasks", "A.md"), []byte("---\nid: A\ntitle: T\nrepo: app\ndepends_on: [X]\n---\nbody\n"), 0o644)
