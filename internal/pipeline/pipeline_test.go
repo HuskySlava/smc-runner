@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -854,22 +855,215 @@ func TestCleanCatchUpKeepsApproval(t *testing.T) {
 func TestConflictResolvedNeedsApprovalAgain(t *testing.T) {
 	v := newEnv(t, nil)
 	v.e.Proj.Approvals.Plan = "auto"
+	v.e.Proj.Retries.Conflicts = 1
 	v.advance(t, state.CodeApproval)
 	pushToMain(t, v, "feature.go", "package main\n// theirs\n")
 	v.fc.byStep["resolve"] = func(st claude.Step, n int) *claude.Result {
 		if st.Resume != "code-session" {
 			t.Errorf("resolve should resume the code session")
 		}
-		os.WriteFile(filepath.Join(st.Dir, "feature.go"), []byte("package main\n// both\n"), 0o644)
-		return &claude.Result{Text: "resolved"}
+		return resolveBoth(st, n)
 	}
 	v.decide(state.CodeApproval, true, "")
 	s := v.advance(t, state.CodeApproval) // back to me after AI resolution
 	if v.fc.count["resolve"] != 1 || v.fc.count["code_review"] != 2 || s.ConflictTries != 1 {
 		t.Fatalf("counts %v tries %d", v.fc.count, s.ConflictTries)
 	}
+	// My approval resets the count, so the limit of 1 allows another one.
+	pushToMain(t, v, "feature.go", "package main\n// theirs 2\n")
+	v.decide(state.CodeApproval, true, "")
+	s = v.advance(t, state.CodeApproval)
+	if v.fc.count["resolve"] != 2 || v.fc.count["code_review"] != 3 || s.ConflictTries != 1 {
+		t.Fatalf("counts %v tries %d", v.fc.count, s.ConflictTries)
+	}
 	v.decide(state.CodeApproval, true, "")
 	v.advance(t, state.Done)
+}
+
+// resolveBoth is a resolve step that works. Each run writes something else.
+func resolveBoth(st claude.Step, n int) *claude.Result {
+	os.WriteFile(filepath.Join(st.Dir, "feature.go"), fmt.Appendf(nil, "package main\n// both %d\n", n), 0o644)
+	return &claude.Result{Text: "resolved"}
+}
+
+// autoConflicts approves everything automatically. Main gets a conflicting
+// change during each of the first n code reviews, and the AI resolves them.
+func (v *env) autoConflicts(t *testing.T, n int) {
+	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+	v.fc.byStep["code_review"] = func(_ claude.Step, i int) *claude.Result {
+		if i <= n {
+			pushToMain(t, v, "feature.go", fmt.Sprintf("package main\n// theirs %d\n", i))
+		}
+		return approve()
+	}
+	v.fc.byStep["resolve"] = resolveBoth
+}
+
+// prompts returns the prompt of every run of the step.
+func (v *env) prompts(step string) []string {
+	var out []string
+	for _, c := range v.fc.calls {
+		if strings.HasSuffix(c.LogPath, "-"+step+".jsonl") {
+			out = append(out, c.Prompt)
+		}
+	}
+	return out
+}
+
+// retry does what the scheduler's Retry does: this package can't import it.
+func (v *env) retry(t *testing.T, hint string) {
+	t.Helper()
+	s, err := v.e.Store.Get(v.t.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.State, s.Reason, s.CodeRounds, s.ConflictTries = s.StuckFrom, "", 0, 0
+	s.Feedback, s.FeedbackFromHuman = hint, true
+	if err := v.e.Store.Put(s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// retriedMerge brings the task to its merge, as after a retry with a hint.
+func (v *env) retriedMerge(t *testing.T, hint string) {
+	t.Helper()
+	v.e.Proj.Approvals.Plan = "auto"
+	s := v.advance(t, state.CodeApproval)
+	v.e.Proj.Approvals.Code = "auto"
+	s.StuckFrom = state.Merging
+	if err := v.e.Store.Put(s); err != nil {
+		t.Fatal(err)
+	}
+	v.retry(t, hint)
+}
+
+func TestConflictsResolvedUpToLimit(t *testing.T) {
+	v := newEnv(t, nil)
+	v.autoConflicts(t, 3)
+	s := v.advance(t, state.Done)
+	if v.fc.count["resolve"] != 3 || v.fc.count["code_review"] != 4 || s.ConflictTries != 3 {
+		t.Fatalf("counts %v tries %d", v.fc.count, s.ConflictTries)
+	}
+}
+
+func TestConflictLimitGoesToMe(t *testing.T) {
+	for _, limit := range []int{3, 1} { // the default and a custom one
+		v := newEnv(t, nil)
+		if limit != 3 {
+			v.e.Proj.Retries.Conflicts = limit
+		}
+		v.autoConflicts(t, limit+1)
+		s := v.advance(t, state.NeedsMe)
+		if s.StuckFrom != state.Merging || v.fc.count["resolve"] != limit {
+			t.Fatalf("limit %d: from %s, counts %v", limit, s.StuckFrom, v.fc.count)
+		}
+		for _, want := range []string{"feature.go", fmt.Sprintf("all %d conflict tries", limit), "retries.conflicts"} {
+			if !strings.Contains(s.Reason, want) {
+				t.Errorf("limit %d: no %q in %q", limit, want, s.Reason)
+			}
+		}
+		if git.MergeInProgress(s.Worktree) {
+			t.Errorf("limit %d: the merge should be aborted", limit)
+		}
+	}
+}
+
+func TestRetryAfterConflictLimit(t *testing.T) {
+	const hint = "keep both flags"
+	v := newEnv(t, nil)
+	v.autoConflicts(t, 4)
+	v.advance(t, state.NeedsMe)
+	v.fc.byStep["code_review"] = func(_ claude.Step, n int) *claude.Result {
+		switch n {
+		case 5: // right after the retried resolve
+			return decline("rename x")
+		case 6:
+			pushToMain(t, v, "feature.go", "package main\n// theirs again\n")
+		}
+		return approve()
+	}
+	v.retry(t, hint)
+	s := v.advance(t, state.Done)
+	resolves, codes := v.prompts("resolve"), v.prompts("code")
+	if len(resolves) != 5 || len(codes) != 2 || s.ConflictTries != 2 {
+		t.Fatalf("counts %v tries %d", v.fc.count, s.ConflictTries)
+	}
+	if p := resolves[3]; !strings.HasPrefix(p, humanOverride) || !strings.Contains(p, hint) || !strings.Contains(p, "Do not run git commands") {
+		t.Errorf("the resolve after the retry should have the hint:\n%s", p)
+	}
+	if !strings.Contains(codes[1], "rename x") {
+		t.Errorf("fix prompt:\n%s", codes[1])
+	}
+	for _, p := range []string{resolves[0], codes[1], resolves[4]} {
+		if strings.Contains(p, hint) || strings.Contains(p, humanOverride) {
+			t.Errorf("the hint should be used once:\n%s", p)
+		}
+	}
+}
+
+func TestHintDroppedWhenConflictIsGone(t *testing.T) {
+	const hint = "keep both flags"
+	for _, tt := range []struct {
+		name, push string // push: a file that main gets
+		codes      int
+	}{
+		{"up to date", "", 1},
+		{"clean catch-up", "unrelated.txt", 1},
+		{"clean catch-up, checks fail", "broken.txt", 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v := newEnv(t, []string{"test ! -f broken.txt || grep -q v2 feature.go"})
+			v.retriedMerge(t, hint)
+			if tt.push != "" {
+				pushToMain(t, v, tt.push, "x\n")
+			}
+			s := v.advance(t, state.Done)
+			codes := v.prompts("code")
+			if v.fc.count["resolve"] != 0 || len(codes) != tt.codes || s.Feedback != "" {
+				t.Fatalf("counts %v, feedback %q", v.fc.count, s.Feedback)
+			}
+			if tt.codes == 2 && (!strings.Contains(codes[1], "Check failed") || strings.Contains(codes[1], hint)) {
+				t.Fatalf("fix prompt:\n%s", codes[1])
+			}
+		})
+	}
+}
+
+func TestInterruptedResolveKeepsHint(t *testing.T) {
+	const hint = "keep both flags"
+	v := newEnv(t, nil)
+	v.retriedMerge(t, hint)
+	pushToMain(t, v, "feature.go", "package main\n// theirs\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v.fc.byStep["resolve"] = func(st claude.Step, n int) *claude.Result {
+		if n == 1 {
+			cancel()
+		}
+		return resolveBoth(st, n)
+	}
+	if _, err := v.e.Advance(ctx, v.t); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want the ctx error", err)
+	}
+	s, err := v.e.Store.Get(v.t.ID)
+	if err != nil || s.State != state.Merging || s.ConflictTries != 0 || s.Feedback != hint {
+		t.Fatalf("saved %+v %v", s, err)
+	}
+	s = v.advance(t, state.Done)
+	if p := v.prompts("resolve"); len(p) != 2 || !strings.Contains(p[1], hint) || s.ConflictTries != 1 {
+		t.Fatalf("tries %d, resolve prompts %q", s.ConflictTries, p)
+	}
+}
+
+func TestHintUsedWhenMarkersAreLeft(t *testing.T) {
+	v := newEnv(t, nil)
+	v.retriedMerge(t, "keep both flags")
+	pushToMain(t, v, "feature.go", "package main\n// theirs\n")
+	v.fc.byStep["resolve"] = func(claude.Step, int) *claude.Result { return &claude.Result{Text: "gave up"} }
+	s := v.advance(t, state.NeedsMe)
+	if !strings.Contains(s.Reason, "conflict markers left") || s.Feedback != "" || s.ConflictTries != 0 {
+		t.Fatalf("got %+v", s)
+	}
 }
 
 func TestConflictLeftOverGoesToMe(t *testing.T) {

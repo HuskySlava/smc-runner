@@ -585,6 +585,25 @@ func TestChanged(t *testing.T) {
 	expect("file removed", true, reload)
 }
 
+func TestRetryResetsConflictTries(t *testing.T) {
+	proj, _, sh := newProject(t, "auto", map[string]string{"A": ""})
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Store.Put(&state.Task{ID: "A", State: state.NeedsMe, StuckFrom: state.Merging, Reason: "x", ConflictTries: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Retry("A", "keep both"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := p.Store.Get("A")
+	if err != nil || s.State != state.Merging || s.ConflictTries != 0 || !strings.Contains(s.Feedback, "keep both") || !s.FeedbackFromHuman {
+		t.Fatalf("retry: %+v %v", s, err)
+	}
+}
+
 func TestActions(t *testing.T) {
 	proj, fc, sh := newProject(t, "manual", map[string]string{"A": ""})
 	p, _ := Open(proj, sh)

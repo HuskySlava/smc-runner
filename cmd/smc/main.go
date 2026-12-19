@@ -545,7 +545,7 @@ func retry(dir, id, hint string) error {
 	if s.State != state.NeedsMe {
 		return fmt.Errorf("%s is %s, not stuck", id, s.State)
 	}
-	s.State, s.Reason, s.PlanRounds, s.CodeRounds = s.StuckFrom, "", 0, 0
+	s.State, s.Reason, s.PlanRounds, s.CodeRounds, s.ConflictTries = s.StuckFrom, "", 0, 0, 0
 	if hint != "" {
 		s.Feedback = strings.TrimSpace(s.Feedback + "\n\nHint from the human: " + hint)
 		s.FeedbackFromHuman = true
@@ -891,6 +891,7 @@ approvals:
 retries:
   plan_review: 3
   code_fix: 3
+  conflicts: 3
 
 # Where a task's linked Jira issue goes as the task moves; "off" = don't move.
 # jira:

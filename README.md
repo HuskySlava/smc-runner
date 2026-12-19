@@ -163,7 +163,9 @@ A waiting task says why: "codes after CT-103" (its own plan is ready), "after CT
 
 When you decline, your note wins over the step's default rules and is read literally ("5 lines" means the whole plan is 5 lines). Every later step and AI review sees it. The task page keeps every plan version and what caused it; "Start from" loads an old version back into the editor.
 
-`project.yaml` sets the checks per repo, the commit format (`{id} - {title} - {summary}`), retry limits, the model per step, and `approvals: {plan: auto, code: auto}` to skip your gates.
+`project.yaml` sets the checks per repo, the commit format (`{id} - {title} - {summary}`), the retry limits (`retries: {plan_review: 3, code_fix: 3, conflicts: 3}`), the model per step, and `approvals: {plan: auto, code: auto}` to skip your gates.
+
+`conflicts` is how many times the AI may resolve a task's merge conflicts since you last approved or retried it; then the task goes to "needs you". Automatic approval doesn't reset the count. A hint you give with a retry also reaches the conflict step.
 
 Stop with Ctrl-C at any time. Running it again continues where it stopped.
 

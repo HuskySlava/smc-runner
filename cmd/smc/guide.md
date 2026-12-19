@@ -75,6 +75,7 @@ approvals:
 retries:
   plan_review: 3                        # AI plan-review rounds before it comes to the human
   code_fix: 3                           # check/review fix rounds before it comes to the human
+  conflicts: 3                          # AI conflict resolutions since the last approval or retry before it comes to the human
 max_parallel: 0                         # 0 = only the global limit
 jira:                                   # optional: where a task's linked Jira issue goes; "off" = don't move
   start_status: In Progress             # when coding starts
