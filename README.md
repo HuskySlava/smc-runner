@@ -22,9 +22,21 @@ claude:
 limits:
   max_parallel: 3      # AI steps at once, across all projects
   usage_pause_at: 0.6  # pause new steps when the 5h or 7d window reaches 60%
+jira:                  # see "Jira (optional)"
+  url: https://company.atlassian.net
+  email: me@company.com
 projects:
   - /path/to/smart-assistant
 ```
+
+### Jira (optional)
+
+For now this only lets you look up an issue from the terminal. Jira Cloud only.
+
+1. Create an API token at [id.atlassian.com](https://id.atlassian.com) > Security.
+2. Export it in the shell or service that runs smc: `export SMC_JIRA_TOKEN=...`. Don't put it in a config file; smc won't read it from there.
+3. Add the `jira:` block above to the global config, with the email of the account that owns the token.
+4. Test it: `smc jira CT-123` prints the issue, its link and the statuses it can move to. It changes nothing.
 
 ## A project
 
@@ -75,4 +87,5 @@ Stop with Ctrl-C at any time. Running it again continues where it stopped.
 
 - Plan and review steps can only read. The coding step can edit only inside its task's worktree, and can run only the repo's check commands.
 - `ANTHROPIC_API_KEY` is never passed to Claude Code, so work is billed to your subscription. A run stops if it starts using usage credits.
+- `SMC_JIRA_TOKEN` is never read from a file, and never passed to Claude Code or to the repo's checks.
 - The page listens on localhost only, and its forms need a per-run token.

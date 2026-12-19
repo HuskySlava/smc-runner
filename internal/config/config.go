@@ -20,6 +20,11 @@ type Global struct {
 		MaxParallel  int     `yaml:"max_parallel"`   // default 3
 		UsagePauseAt float64 `yaml:"usage_pause_at"` // 0..1, default 0.6
 	} `yaml:"limits"`
+	// Optional. The token comes only from the env var SMC_JIRA_TOKEN.
+	Jira struct {
+		URL   string `yaml:"url"` // e.g. https://company.atlassian.net
+		Email string `yaml:"email"`
+	} `yaml:"jira"`
 	Projects []string `yaml:"projects"`
 }
 

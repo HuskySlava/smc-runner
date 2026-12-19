@@ -54,6 +54,20 @@ func TestLoadGlobalMissing(t *testing.T) {
 	}
 }
 
+func TestLoadGlobalJira(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	os.WriteFile(path, []byte("jira:\n  url: https://company.atlassian.net\n  email: me@company.com\n"), 0o644)
+	g, err := LoadGlobal(path)
+	if err != nil || g.Jira.URL != "https://company.atlassian.net" || g.Jira.Email != "me@company.com" {
+		t.Fatalf("got %+v %v", g, err)
+	}
+	os.WriteFile(path, []byte("projects: [/a]\n"), 0o644)
+	g, err = LoadGlobal(path)
+	if err != nil || g.Jira.URL != "" || g.Jira.Email != "" || g.Claude.Bin != "claude" || g.Limits.MaxParallel != 3 {
+		t.Fatalf("without jira: got %+v %v", g, err)
+	}
+}
+
 func TestAddProject(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "config.yaml")
 	if err := AddProject(path, "/a"); err != nil {
