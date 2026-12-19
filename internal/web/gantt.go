@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +42,8 @@ type ganttTask struct {
 	Bars      []ganttBar `json:"bars"`
 	Live      *ganttLive `json:"live"`
 	Next      *ganttNext `json:"next"`
+	Deps      []string   `json:"deps"`   // the tasks it depends on directly, for the arrows
+	Blocks    int        `json:"blocks"` // unfinished tasks that wait for it, if it is stuck or needs me
 }
 
 type ganttJira struct {
@@ -103,6 +106,10 @@ func buildGantt(proj string, tasks []scheduler.TaskView, tl scheduler.Timeline, 
 	for _, g := range tl.Off {
 		d.Off = append(d.Off, ganttGap{Start: ms(g.Start), End: ms(g.End)})
 	}
+	known := map[string]bool{}
+	for _, v := range tasks {
+		known[v.Task.ID] = true
+	}
 	steps := map[string]int{} // task id → step of its dashed box
 	for _, v := range tasks {
 		phases := tl.Tasks[v.Task.ID]
@@ -113,6 +120,12 @@ func buildGantt(proj string, tasks []scheduler.TaskView, tl scheduler.Timeline, 
 			URL:   "/p/" + url.PathEscape(proj) + "/t/" + url.PathEscape(v.Task.ID),
 			After: strings.Join(v.Task.DependsOn, ", "),
 			Note:  v.Note,
+			Deps:  []string{},
+		}
+		for _, id := range v.Task.DependsOn {
+			if known[id] && id != t.ID && !slices.Contains(t.Deps, id) {
+				t.Deps = append(t.Deps, id)
+			}
 		}
 		if v.Jira != nil {
 			t.Jira = &ganttJira{Key: v.Jira.Key, URL: webURL(v.Jira.URL), Status: v.Jira.Status}
@@ -138,7 +151,11 @@ func buildGantt(proj string, tasks []scheduler.TaskView, tl scheduler.Timeline, 
 		// Not v.NeedsMe: a cancelled blocker sets that too.
 		gateNeedsMe := gate != "" && !v.Decision && !auto
 		t.Bars = ganttBars(phases, gateNeedsMe, auto, v.JiraWait)
-		t.show(v, phases, tl.Off, gate, gateNeedsMe)
+		t.show(v, phases, tl.Off, gate, gateNeedsMe, waitText(v, now))
+		// Only next to a label that says so: see gateNeedsMe.
+		if t.Live != nil && (t.Live.Style == "you" || t.Live.Style == "bad") {
+			t.Blocks = v.Blocks
+		}
 
 		if t.Next != nil {
 			for _, b := range v.Blockers {
@@ -173,8 +190,8 @@ func ganttBars(phases []pipeline.Phase, gateNeedsMe, autoGate, jiraWait bool) []
 	return bars
 }
 
-// show sets the icon and what is right of the now line.
-func (t *ganttTask) show(v scheduler.TaskView, phases []pipeline.Phase, off []pipeline.Gap, gate string, gateNeedsMe bool) {
+// show sets the icon and what is right of the now line. wait is its waitText.
+func (t *ganttTask) show(v scheduler.TaskView, phases []pipeline.Phase, off []pipeline.Gap, gate string, gateNeedsMe bool, wait string) {
 	// The state and the timeline are read one after the other, so for one
 	// refresh the open phase may not match the state. Then no time is shown.
 	var open pipeline.Phase
@@ -187,7 +204,6 @@ func (t *ganttTask) show(v scheduler.TaskView, phases []pipeline.Phase, off []pi
 		}
 		return ms(waitingSince(phases, off))
 	}
-	after := strings.Join(v.Blockers, ", ")
 	kind, works := workKinds[v.State.State]
 
 	switch st := v.State.State; {
@@ -220,14 +236,14 @@ func (t *ganttTask) show(v scheduler.TaskView, phases []pipeline.Phase, off []pi
 	case st == state.New:
 		t.Icon, t.IconLabel = "new", "not started"
 		t.Next = &ganttNext{Text: "starts next"}
-		if after != "" {
-			t.Next.Text = "after " + after
+		if wait != "" {
+			t.Next.Text = wait
 		}
 	case st == state.PlanApproved:
 		t.Icon, t.IconLabel = "wait", "waiting"
 		t.Next = &ganttNext{Text: "codes next"}
-		if after != "" {
-			t.Next.Text = "codes after " + after
+		if wait != "" {
+			t.Next.Text = wait
 		}
 	case v.JiraWait:
 		t.Icon, t.IconLabel = "wait", "waiting"
@@ -235,7 +251,14 @@ func (t *ganttTask) show(v scheduler.TaskView, phases []pipeline.Phase, off []pi
 		if open.Kind == pipeline.KindPlan || open.Kind == pipeline.KindWait {
 			t.Live.Since = ms(open.Start)
 		}
-	case works && open.Kind == pipeline.KindWait:
+	case works && v.Wait != nil:
+		t.Icon, t.IconLabel = "wait", "waiting"
+		t.Live = &ganttLive{Style: "muted", Text: wait}
+		// A limit shows its end instead: there is no room for both.
+		if open.Kind == pipeline.KindWait && v.Wait.Until.IsZero() {
+			t.Live.Since = ms(open.Start)
+		}
+	case works && open.Kind == pipeline.KindWait: // `smc run` in a terminal, or the wait ended just now
 		t.Icon, t.IconLabel = "wait", "waiting"
 		t.Live = &ganttLive{Style: "muted", Text: "waiting: " + open.Note, Since: ms(open.Start)}
 		if strings.HasPrefix(open.Note, "for ") {

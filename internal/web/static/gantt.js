@@ -157,7 +157,7 @@
       const at = t.mergedAt ? " " + day(t.mergedAt) + ", " + clock(t.mergedAt) : "";
       list.push(setText(node(key + "earlier", () => el("span", "earlier")), "← merged" + at));
     }
-    if (t.live) list.push(liveLabel(t.live, key));
+    if (t.live) list.push(liveLabel(t.live, t.blocks, key));
     if (t.next) {
       const n = setText(node(key + "next", () => el("span", "next")), t.next.text);
       const w = (100 - NOW_AT) / 2;
@@ -170,9 +170,9 @@
     return place(node(key + "track", () => el("div", "track")), list);
   }
 
-  function liveLabel(live, key) {
+  function liveLabel(live, blocks, key) {
     const n = node(key + "live", () => el("span"));
-    const time = live.since ? " · " + dur(now - live.since) : "";
+    const time = (blocks ? " · blocks " + blocks : "") + (live.since ? " · " + dur(now - live.since) : "");
     n.className = "live " + live.style;
     n.title = live.text + time;
     n.style.left = NOW_AT + "%";
@@ -221,6 +221,112 @@
     return place(node("over", () => el("div", "over")), list);
   }
 
+  // ---- dependencies of the task under the pointer or with the focus ----
+
+  let view; // of the last draw
+  let hovered = null, focused = null; // task ids; hover wins
+  let pointer = null; // where it was last, while it is over the gantt
+
+  const find = (id) => data.tasks.find((t) => t.id === id);
+  const rowID = (n) => { const row = n && n.closest("[data-task]"); return row && g.contains(row) ? row.dataset.task : null; };
+  // Not after a click: its arrows would stay when the pointer leaves.
+  const focusID = () => { const n = document.activeElement; return n && n.matches(":focus-visible") ? rowID(n) : null; };
+
+  // links returns the active task and its direct dependencies, as [from, to].
+  function links() {
+    const t = find(hovered) || find(focused);
+    if (!t) return null;
+    const pairs = t.deps.map((id) => [find(id), t]);
+    data.tasks.forEach((other) => { if (other.deps.includes(t.id)) pairs.push([t, other]); });
+    return { task: t, pairs };
+  }
+
+  // The classes are set in one go: without the fade for a moment, it would run again.
+  function rowClass(t, active) {
+    let cls = t.cancelled ? "g-row cancelled" : "g-row";
+    if (active) cls += active.task === t ? " on" : active.pairs.some((p) => p.includes(t)) ? " linked" : " faded";
+    return cls;
+  }
+
+  function mark() {
+    const active = links();
+    data.tasks.forEach((t) => { nodes.get(JSON.stringify(t.id) + " row").className = rowClass(t, active); });
+    drawArrows();
+  }
+
+  // ends says where a task's arrows start and end, in px from the left of the
+  // track. out: the end is at the edge, as its bar started before the range.
+  function ends(t, width) {
+    const px = (time) => Math.max(0, (view.x(time) / 100) * width);
+    const key = JSON.stringify(t.id) + " ", row = nodes.get(key + "row"), box = nodes.get(key + "next");
+    const r = { top: row.offsetTop, bottom: row.offsetTop + row.offsetHeight, y: row.offsetTop + row.offsetHeight / 2, out: false };
+    const last = t.bars[t.bars.length - 1];
+    if (box) {
+      r.end = box.offsetLeft;
+      r.start = r.end + box.offsetWidth;
+    } else if (last) {
+      const first = (t.bars.find((b) => b.kind === "code") || last).start;
+      r.end = px(first);
+      r.out = first < view.from;
+      r.start = px(last.end || now);
+    } else { // only a label: after the now line, or for a merged task at the left edge
+      r.start = t.merged ? 0 : px(now);
+      r.end = t.merged ? 0 : r.start + 8;
+      r.out = t.merged;
+    }
+    return r;
+  }
+
+  // route returns an arrow's points. It goes up or down where both rows are
+  // empty: right after the now line for a box, else just before the bar.
+  function route(a, b, width) {
+    const nowX = (NOW_AT / 100) * width;
+    if (b.out) { // to the edge, pointing at what is further left
+      const x = a.start + 10;
+      return [[a.start, a.y], [x, a.y], [x, b.y], [0, b.y]];
+    }
+    const x = b.end > nowX ? Math.max(a.start, nowX) + 3 : b.end - 9;
+    if (x >= a.start && x <= b.end - 4) return [[a.start, a.y], [x, a.y], [x, b.y], [b.end, b.y]];
+    // The end is left of the start: go back along the line between the rows.
+    const right = a.start + 6, left = Math.max(0, b.end - 9), gap = b.y > a.y ? b.top : b.bottom;
+    return [[a.start, a.y], [right, a.y], [right, gap], [left, gap], [left, b.y], [b.end, b.y]];
+  }
+
+  function drawArrows() {
+    const layer = nodes.get("arrows"), active = links();
+    const width = layer.getBoundingClientRect().width;
+    const shapes = [];
+    if (active && width) {
+      active.pairs.forEach(([from, to]) => {
+        const points = route(ends(from, width), ends(to, width), width);
+        const [x, y] = points[points.length - 1], back = x < points[points.length - 2][0] ? 5 : -5;
+        shapes.push(svg("polyline", { points: points.join(" ") }));
+        shapes.push(svg("polygon", { points: [[x, y], [x + back, y - 4], [x + back, y + 4]].join(" ") }));
+      });
+    }
+    place(layer, shapes);
+  }
+
+  function setActive(hover, focus) {
+    if (hover === hovered && focus === focused) return;
+    hovered = hover;
+    focused = focus;
+    mark();
+  }
+  // g stays when its rows are redrawn, so these keep working.
+  ["pointerover", "pointermove"].forEach((type) => g.addEventListener(type, (ev) => {
+    pointer = [ev.clientX, ev.clientY];
+    setActive(rowID(ev.target), focused);
+  }));
+  g.addEventListener("pointerleave", () => {
+    pointer = null;
+    setActive(null, focused);
+  });
+  // A moment later: a redraw can take the focus away and give it back.
+  const focusMoved = () => setTimeout(() => setActive(hovered, focusID()));
+  g.addEventListener("focusin", focusMoved);
+  g.addEventListener("focusout", focusMoved);
+
   // ---- draw ----
 
   let scrolled = false;
@@ -242,30 +348,36 @@
       const starts = data.tasks.flatMap((t) => t.bars.map((b) => b.start));
       range = starts.length ? now - starts.reduce((a, b) => Math.min(a, b)) + 10 * MIN : 360 * MIN;
     }
-    const view = {
+    view = {
       from: now - range,
       x: (t) => (1 - (now - t) / range) * NOW_AT,
       maxStep: data.tasks.reduce((m, t) => Math.max(m, t.next ? t.next.step : 0), 0),
     };
 
-    const focused = g.contains(document.activeElement) ? document.activeElement : null;
-    const focusedRow = focused && focused.closest("[data-task]");
+    const focus = g.contains(document.activeElement) ? document.activeElement : null;
+    const focusRow = focus && focus.closest("[data-task]");
+    const active = links();
     used = new Map();
     const head = node("head", () => place(el("div", "g-row head"), [el("div", "name", "Task"), el("div")]));
     const rows = data.tasks.map((t) => {
       const key = JSON.stringify(t.id) + " ";
       const row = node(key + "row", () => el("div"));
-      row.className = t.cancelled ? "g-row cancelled" : "g-row";
+      row.className = rowClass(t, active);
       row.dataset.task = t.id;
       return place(row, [nameCell(t, key), track(t, key, view)]);
     });
-    place(g, [head, ...rows, overlay(view)]);
+    place(g, [head, ...rows, overlay(view), node("arrows", () => svg("svg", { class: "arrows", "aria-hidden": "true" }))]);
     nodes = used;
 
-    if (focused && document.activeElement !== focused) { // it moved or disappeared
-      const to = focused.isConnected ? focused : nodes.get(JSON.stringify(focusedRow.dataset.task) + " title");
+    if (focus && document.activeElement !== focus) { // it moved or disappeared
+      const to = focus.isConnected ? focus : nodes.get(JSON.stringify(focusRow.dataset.task) + " title");
       if (to) to.focus({ preventScroll: true });
     }
+    // Now, not at the next event: the arrows must not be gone in between. The
+    // rows may have moved under the pointer.
+    hovered = pointer && rowID(document.elementFromPoint(...pointer));
+    focused = focusID();
+    mark();
     if (tipFor) {
       if (tipFor.isConnected) fillTip();
       else hideTip();
@@ -316,6 +428,7 @@
   });
   document.addEventListener("smc:refresh", load);
   load();
+  new ResizeObserver(drawArrows).observe(g); // they are in px, unlike the bars
 
   // Times and open bars grow by themselves, but only while we are connected:
   // otherwise we don't know that the work goes on.

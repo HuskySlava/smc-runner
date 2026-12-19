@@ -72,6 +72,10 @@ type TaskView struct {
 	Depth    int       // longest dependency chain above it, for the gantt
 	Jira     *JiraView // nil = no link
 	JiraWait bool      // planning waits for Jira to answer
+
+	HeldBy []string          // blockers that keep it from its next step now
+	Wait   *pipeline.Waiting // what its running step waits for; nil = nothing
+	Blocks int               // unfinished tasks that wait for it, if it needs me
 }
 
 // JiraView is a task's Jira issue as the UI sees it.
@@ -588,11 +592,13 @@ func (p *Project) Snapshot() Snapshot {
 		snap.LoadErr = loadErr.Error()
 	}
 	depth := depths(tasks)
+	states := map[string]*state.Task{}
 	for _, t := range tasks {
 		s, err := p.Store.Get(t.ID)
 		if err != nil {
 			s = &state.Task{ID: t.ID, State: "error: " + err.Error()}
 		}
+		states[t.ID] = s
 		v := TaskView{Task: t, State: s, Running: running[t.ID], Problem: problems[t.ID], Depth: depth[t.ID]}
 		if v.Running {
 			snap.Running++
@@ -629,6 +635,19 @@ func (p *Project) Snapshot() Snapshot {
 		}
 		v.Note = strings.Join(notes, "; ")
 		snap.Tasks = append(snap.Tasks, v)
+	}
+	for i := range snap.Tasks { // these need the states of all tasks
+		v := &snap.Tasks[i]
+		if finished(v.State) {
+			continue
+		}
+		if v.Problem == "" && v.State.State != state.NeedsMe {
+			v.HeldBy = heldBy(v.Task, states)
+			v.Wait = p.Engine.Waiting(v.Task.ID)
+		}
+		if v.NeedsMe {
+			v.Blocks = blocks(v.Task.ID, tasks, states)
+		}
 	}
 	return snap
 }

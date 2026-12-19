@@ -538,7 +538,14 @@ func TestUsageWaitsAreSaved(t *testing.T) {
 	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	now := start
 	v.e.Now = func() time.Time { return now }
-	v.e.Sleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+	var untils []time.Time
+	v.e.Sleep = func(_ context.Context, d time.Duration) error {
+		if w := v.e.Waiting("SA-1"); w != nil {
+			untils = append(untils, w.Until)
+		}
+		now = now.Add(d)
+		return nil
+	}
 	v.fc.byStep["plan"] = func(_ claude.Step, n int) *claude.Result {
 		if n == 1 { // limit hit, reset unknown: 15m + 1m
 			return &claude.Result{IsError: true, Text: "You've hit your limit"}
@@ -555,6 +562,12 @@ func TestUsageWaitsAreSaved(t *testing.T) {
 		t.Fatalf("waits: %+v %v, want the limit hit and the pause", ws, err)
 	}
 	mid := start.Add(16 * time.Minute)
+	if len(untils) != 2 || !untils[0].Equal(start.Add(15*time.Minute)) || !untils[1].Equal(mid.Add(time.Hour)) {
+		t.Fatalf("waiting until %v", untils)
+	}
+	if w := v.e.Waiting("SA-1"); w != nil {
+		t.Fatalf("still waiting: %+v", w)
+	}
 	for i, want := range []state.Wait{
 		{Why: "Claude usage limit", Start: start, End: mid},
 		{Why: "Claude usage limit", Start: mid, End: mid.Add(61 * time.Minute)},
@@ -582,6 +595,22 @@ func TestInterruptedWaitIsClosed(t *testing.T) {
 	ws, _ := v.e.Store.Waits("SA-1")
 	if len(ws) != 1 || ws[0].End.Sub(ws[0].Start) != 5*time.Minute {
 		t.Fatalf("waits: %+v", ws)
+	}
+}
+
+func TestCancelledSlotWaitEnds(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Now, v.e.Slots = time.Now, []Limiter{NewLimiter(1)}
+	if err := v.e.acquire(context.Background(), "SA-0"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := v.e.acquire(ctx, "SA-1"); err == nil {
+		t.Fatal("want the ctx error")
+	}
+	if w := v.e.Waiting("SA-1"); w != nil {
+		t.Fatalf("still waiting: %+v", w)
 	}
 }
 
@@ -623,6 +652,9 @@ func TestSlotWaitIsSaved(t *testing.T) {
 	if ws[0].Why != "for a free slot" || !ws[0].End.IsZero() {
 		t.Fatalf("want an open wait, got %+v", ws[0])
 	}
+	if w := v.e.Waiting("SA-1"); w == nil || !w.Until.IsZero() {
+		t.Fatalf("waiting: %+v, want one for a slot", w)
+	}
 	offset.Store(int64(10 * time.Minute))
 	slot.release()
 	if err := <-done; err != nil {
@@ -630,6 +662,9 @@ func TestSlotWaitIsSaved(t *testing.T) {
 	}
 	if !endedInTime.Load() {
 		t.Fatal("the end of the wait was not signalled")
+	}
+	if w := v.e.Waiting("SA-1"); w != nil {
+		t.Fatalf("still waiting: %+v", w)
 	}
 	ws, _ = v.e.Store.Waits("SA-1") // the review got its slot at once: nothing saved
 	if len(ws) != 1 || ws[0].End.Sub(ws[0].Start) != 10*time.Minute {

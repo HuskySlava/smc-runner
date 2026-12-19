@@ -162,10 +162,10 @@ func TestPagesAndApproval(t *testing.T) {
 		t.Fatalf("project %d:\n%s", code, body)
 	}
 	g := ganttOn(t, body)
-	if a := g["A"]; a.Icon != "you" || a.Live == nil || a.Live.Text != "plan needs you" || a.URL != "/p/shop/t/A" {
+	if a := g["A"]; a.Icon != "you" || a.Live == nil || a.Live.Text != "plan needs you" || a.URL != "/p/shop/t/A" || a.Blocks != 1 {
 		t.Fatalf("A: %+v", a)
 	}
-	if b := g["B"]; b.Title != evilTitle || b.Next == nil || b.Next.Text != "after A" {
+	if b := g["B"]; b.Title != evilTitle || b.Next == nil || b.Next.Text != "after A" || !slices.Equal(b.Deps, []string{"A"}) {
 		t.Fatalf("B: %+v", b)
 	}
 	for _, want := range []string{`<main class="wide">`, "Activity", `id="gantt-empty" hidden>`, `<section id="gantt">`} {
@@ -210,6 +210,14 @@ func TestPagesAndApproval(t *testing.T) {
 	_, body = get(t, h, "/p/shop")
 	if a := ganttOn(t, body)["A"]; a.PR == nil || *a.PR != (ganttPR{1, "https://github.com/x/y/pull/1"}) || len(a.Bars) == 0 {
 		t.Fatalf("A with a PR: %+v", a)
+	}
+	if err := hub.Project("shop").Decide("B", true, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, hub, "B", state.PlanApproved)
+	_, body = get(t, h, "/p/shop")
+	if b := ganttOn(t, body)["B"]; b.Next == nil || b.Next.Text != "codes after A" {
+		t.Fatalf("B with its plan approved: %+v", b)
 	}
 
 	// The PR gate doesn't name a host: the repo may be on any.

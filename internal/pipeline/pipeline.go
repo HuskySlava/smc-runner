@@ -48,6 +48,14 @@ type Engine struct {
 
 	outMu      sync.Mutex
 	mergeLocks sync.Map // repo dir → *sync.Mutex: one merge at a time per repo
+
+	waitMu  sync.Mutex
+	waiting map[string]Waiting // task id → what its step waits for now
+}
+
+// Waiting is what a task's step waits for before it can go on.
+type Waiting struct {
+	Until time.Time // when the Claude usage limit resets; zero = waits for a free slot
 }
 
 const verdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","decline"]},"summary":{"type":"string"},"comments":{"type":"array","items":{"type":"string"}}},"required":["verdict","summary","comments"]}`
@@ -865,7 +873,7 @@ func (e *Engine) waitForUsage(ctx context.Context, id string) error {
 // pause makes the task sleep until a minute after the usage resets.
 func (e *Engine) pause(ctx context.Context, id string, until time.Time, why string) error {
 	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why})
-	defer e.startWait(id, waitUsage)()
+	defer e.startWait(id, waitUsage, until)()
 	e.Usage.enter(until.Add(time.Minute))
 	err := e.Sleep(ctx, until.Sub(e.Now())+time.Minute)
 	e.Usage.leave(err == nil)
@@ -873,14 +881,17 @@ func (e *Engine) pause(ctx context.Context, id string, until time.Time, why stri
 }
 
 // startWait records that the task's step can't go on; stop records the end.
-// Waits under minWait are forgotten.
-func (e *Engine) startWait(id, why string) (stop func()) {
+// Waits under minWait are forgotten. until is for Waiting.
+func (e *Engine) startWait(id, why string, until time.Time) (stop func()) {
 	start := e.Now().Round(0) // wall clock: a sleeping laptop counts
+	// The store signals its changes to the pages, so Waiting changes first.
+	e.setWaiting(id, &Waiting{Until: until})
 	row, err := e.Store.StartWait(id, why, start)
-	if err != nil {
-		return func() {}
-	}
 	return func() {
+		e.setWaiting(id, nil)
+		if err != nil {
+			return
+		}
 		end := e.Now().Round(0)
 		if end.Sub(start) < minWait {
 			e.Store.DropWait(row)
@@ -890,9 +901,33 @@ func (e *Engine) startWait(id, why string) (stop func()) {
 	}
 }
 
+// Waiting returns what the task's step waits for now, or nil. It is kept in
+// memory only: a wait saved in the store may be left over from a crash.
+func (e *Engine) Waiting(id string) *Waiting {
+	e.waitMu.Lock()
+	defer e.waitMu.Unlock()
+	if w, ok := e.waiting[id]; ok {
+		return &w
+	}
+	return nil
+}
+
+func (e *Engine) setWaiting(id string, w *Waiting) {
+	e.waitMu.Lock()
+	defer e.waitMu.Unlock()
+	if w == nil {
+		delete(e.waiting, id)
+		return
+	}
+	if e.waiting == nil {
+		e.waiting = map[string]Waiting{}
+	}
+	e.waiting[id] = *w
+}
+
 // acquire takes a slot in every limiter, waiting for a free one.
 func (e *Engine) acquire(ctx context.Context, id string) error {
-	defer e.startWait(id, waitSlot)()
+	defer e.startWait(id, waitSlot, time.Time{})()
 	for i, l := range e.Slots {
 		if err := l.acquire(ctx); err != nil {
 			for _, held := range e.Slots[:i] {
