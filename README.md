@@ -148,7 +148,7 @@ smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal ap
 
 On a public repo, plans (in the PR description) and AI reviews (PR comments) are public too.
 
-On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports. Pages update by themselves as soon as something happens. The top bar says "live" while that works, and "reconnecting" while the page can't reach smc; it catches up by itself once smc is back.
+On the web page: approve or edit plans, approve PRs (ask for changes with normal PR comments, then decline), retry or cancel stuck tasks, read the logs, and see reports. Above the gantt, a strip counts the tasks (merged, running, need you, waiting, not started) and shows your Claude usage, with a line on each bar where smc pauses. While work is paused on the usage limit, a banner there says when it continues. Pages update by themselves as soon as something happens. The top bar says "live" while that works, and "reconnecting" while the page can't reach smc; it catches up by itself once smc is back.
 
 While an AI step runs, the task's page shows what Claude is doing right now, one line per action: the files it reads and edits, the commands it runs, and what it says. Times are when your browser first saw the line; lines from before you opened the page, or from while its tab was hidden, have none. "full log" opens the whole log.
 

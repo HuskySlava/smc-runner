@@ -323,6 +323,19 @@ func TestUsagePause(t *testing.T) {
 	if len(slept) != 1 || slept[0] != time.Hour+time.Minute {
 		t.Fatalf("slept %v, want one pause of 1h1m before the review", slept)
 	}
+	if _, hits, _ := v.e.Usage.Snapshot(); len(hits) != 1 || hits[0].Why != "5-hour limit over pause level" {
+		t.Fatalf("hits: %+v", hits)
+	}
+}
+
+func TestWindowName(t *testing.T) {
+	for key, want := range map[string]string{
+		"five_hour": "5-hour limit", "seven_day": "Weekly", "seven_day_opus": "seven day opus",
+	} {
+		if got := WindowName(key); got != want {
+			t.Errorf("%s: %q, want %q", key, got, want)
+		}
+	}
 }
 
 // recordPauses counts pauses and resumes in order, e.g. "pause 13:01".

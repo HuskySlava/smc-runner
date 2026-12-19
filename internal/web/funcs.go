@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
 )
@@ -108,19 +109,53 @@ var funcs = template.FuncMap{
 		}
 		return t.Local().Format("Jan 2 15:04")
 	},
-	"ago": func(t time.Time) string {
-		if t.IsZero() {
-			return "never"
-		}
-		d := time.Since(t).Round(time.Second)
-		if d < time.Minute {
-			return "just now"
-		}
-		return d.Round(time.Minute).String() + " ago"
-	},
-	"join":  func(s []string) string { return strings.Join(s, ", ") },
-	"add":   func(a, b int) int { return a + b },
-	"steps": func(s string) string { return strings.ReplaceAll(s, "_", " ") },
+	"ago":        ago,
+	"resets":     resets,
+	"windowName": pipeline.WindowName,
+	"join":       func(s []string) string { return strings.Join(s, ", ") },
+	"add":        func(a, b int) int { return a + b },
+	"steps":      func(s string) string { return strings.ReplaceAll(s, "_", " ") },
+}
+
+func ago(t time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	d := time.Since(t).Round(time.Second)
+	if d < time.Minute {
+		return "just now"
+	}
+	return strings.TrimSuffix(d.Round(time.Minute).String(), "0s") + " ago"
+}
+
+// clock shows a local time, with the weekday in the coming days and the date
+// on any other day.
+func clock(t, now time.Time) string {
+	t, now = t.Local(), now.Local()
+	// Count in UTC, where every day has 24 hours.
+	day := func(t time.Time) time.Time {
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	switch days := int(day(t).Sub(day(now)).Hours() / 24); {
+	case days == 0:
+		return t.Format("15:04")
+	case days >= 1 && days <= 6:
+		return t.Format("Mon 15:04")
+	}
+	return t.Format("Jan 2 15:04")
+}
+
+// resets says when a usage window resets, or did if the reading is older than
+// that; "" if unknown.
+func resets(t time.Time) string {
+	if t.Unix() <= 0 {
+		return ""
+	}
+	now := time.Now()
+	if t.After(now) {
+		return "resets " + clock(t, now)
+	}
+	return "reset " + clock(t, now)
 }
 
 // waitText says what a task that can't go on waits for, or "".

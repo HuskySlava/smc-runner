@@ -48,6 +48,7 @@ h2 { font-size: 15px; margin: 26px 0 10px; }
 .title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .flash { padding: 8px 12px; border-radius: 6px; background: var(--ok-bg); color: var(--ok); }
 .flash.err { background: var(--bad-bg); color: var(--bad); }
+.banner { padding: 8px 12px; border-radius: 6px; border: 1px solid var(--line); }
 table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-weight: 600; color: var(--muted); font-size: 12px; }
@@ -69,9 +70,10 @@ tr:last-child td { border-bottom: 0; }
 .meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 .meter { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
 .meter-head { display: flex; justify-content: space-between; }
-.bar { height: 8px; background: var(--off-bg); border-radius: 4px; margin: 6px 0; overflow: hidden; }
+.bar { position: relative; height: 8px; background: var(--off-bg); border-radius: 4px; margin: 6px 0; overflow: hidden; }
 .bar div { height: 100%; background: var(--run); }
 .bar div.hot { background: var(--you); }
+.bar .mark { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -2px; background: var(--fg); } /* the margin keeps 100% visible */
 .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
 input[type=text], textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
 textarea.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
@@ -111,6 +113,14 @@ details { margin: 6px 0; }
 #now-lines time { flex: none; width: 5ch; color: var(--muted); font-variant-numeric: tabular-nums; }
 #now-lines span { min-width: 0; overflow-wrap: anywhere; }
 #now-lines .err { color: var(--bad); }
+
+/* How it is going, above the gantt. A narrow screen wraps between the counts
+   and windows; the bars shrink before the text does. */
+.counts { margin: 8px 0; }
+.counts span { white-space: nowrap; }
+.usage-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; margin: 8px 0; }
+.window { display: flex; align-items: center; gap: 8px; max-width: 100%; }
+.window .bar { flex: 0 100 120px; min-width: 30px; margin: 0; }
 
 /* The gantt on the project page, drawn by gantt.js. */
 #gantt :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
