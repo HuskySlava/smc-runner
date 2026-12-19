@@ -36,9 +36,32 @@ func (g GH) run(dir, stdin string, args ...string) (string, error) {
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("gh %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+		return "", &ghError{args: args, err: err, said: strings.TrimSpace(errb.String())}
 	}
 	return strings.TrimSpace(out.String()), nil
+}
+
+// ghError is a failed gh command.
+type ghError struct {
+	args []string
+	err  error
+	said string // gh's own message (stderr)
+}
+
+func (e *ghError) Error() string {
+	return fmt.Sprintf("gh %s: %v: %s", strings.Join(e.args, " "), e.err, e.said)
+}
+
+func (e *ghError) Unwrap() error { return e.err }
+
+// said returns what gh itself wrote about the failure, in lower case. The
+// whole error also has the arguments, such as --draft and the PR's title.
+func said(err error) string {
+	var ge *ghError
+	if errors.As(err, &ge) {
+		return strings.ToLower(ge.said)
+	}
+	return ""
 }
 
 // Check reports whether gh is installed and logged in.
@@ -57,11 +80,11 @@ func (g GH) CreateDraftPR(dir, base, branch, title, body string) (int, string, b
 	args := []string{"pr", "create", "--base", base, "--head", branch, "--title", title, "--body-file", "-"}
 	draft := true
 	out, err := g.run(dir, body, append(args, "--draft")...)
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "draft") {
+	if strings.Contains(said(err), "draft") { // not available on this repo
 		draft = false
 		out, err = g.run(dir, body, args...)
 	}
-	if err != nil && strings.Contains(err.Error(), "already exists") {
+	if strings.Contains(said(err), "already exists") {
 		// Restart after creating it: reuse the open PR for the branch.
 		out, verr := g.run(dir, "", "pr", "view", branch, "--json", "number,url,isDraft")
 		if verr != nil {

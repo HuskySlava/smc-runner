@@ -106,6 +106,36 @@ func TestGHDoesntGetSecrets(t *testing.T) {
 	}
 }
 
+// Only gh saying that drafts aren't available makes the PR a normal one: the
+// failed command's own text has "--draft" in it too.
+func TestCreateDraftPRFallsBackOnlyWithoutDrafts(t *testing.T) {
+	for _, tt := range []struct {
+		name, says string
+		wantErr    bool
+	}{
+		{"no drafts", "Draft pull requests are not supported in this repository", false},
+		{"another failure", "error connecting to api.github.com", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "gh")
+			script := `#!/bin/sh
+case "$*" in
+  *--draft*) echo "` + tt.says + `" >&2; exit 1 ;;
+  *) echo "https://github.com/me/r/pull/7" ;;
+esac
+`
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			n, _, draft, err := GH{Bin: bin}.CreateDraftPR(dir, "main", "smc/SA-1", "Draft mode", "b")
+			if tt.wantErr != (err != nil) || draft || (err == nil && n != 7) {
+				t.Fatalf("got PR %d, draft %v, err %v", n, draft, err)
+			}
+		})
+	}
+}
+
 func TestCreateDraftPRReusesExisting(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh
