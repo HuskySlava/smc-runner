@@ -60,6 +60,49 @@ func TestDecisions(t *testing.T) {
 	}
 }
 
+func TestJiraChecks(t *testing.T) {
+	s := open(t)
+	t0 := time.Unix(1700000000, 5)
+	put := func(at time.Time, title, errText string) {
+		t.Helper()
+		c := &JiraCheck{Key: "CT-1", At: at, Issue: &JiraIssue{Key: "CT-1", Title: title}, Err: errText, Temporary: errText != ""}
+		if err := s.PutJiraCheck("A", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(at time.Time, title, errText string) {
+		t.Helper()
+		c, err := s.JiraCheck("A")
+		if err != nil || !c.At.Equal(at) || c.Key != "CT-1" || c.Issue.Title != title || c.Err != errText || c.Temporary != (errText != "") {
+			t.Fatalf("got %+v %+v %v, want %s %q %q", c, c.Issue, err, at, title, errText)
+		}
+	}
+
+	if err := s.ResetJiraCheck("A", t0); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.JiraCheck("A"); err != nil || c.Key != "" || !c.At.IsZero() {
+		t.Fatalf("want an empty check, got %+v %v", c, err)
+	}
+
+	put(t0, "one", "down")
+	want(t0, "one", "down")
+	put(t0.Add(-time.Second), "older", "")
+	want(t0, "one", "down")
+
+	reset := t0.Add(time.Minute)
+	if err := s.ResetJiraCheck("A", reset); err != nil {
+		t.Fatal(err)
+	}
+	want(time.Time{}, "one", "")
+	put(reset.Add(-time.Nanosecond), "started before the reset", "down")
+	want(time.Time{}, "one", "")
+	put(reset, "two", "")
+	want(reset, "two", "")
+	put(reset.Add(time.Second), "three", "down")
+	want(reset.Add(time.Second), "three", "down")
+}
+
 func TestRunsAndEvents(t *testing.T) {
 	s := open(t)
 	start := time.Now().Truncate(time.Second)

@@ -217,6 +217,17 @@ func TestBadKeys(t *testing.T) {
 	}
 }
 
+func TestCheckKey(t *testing.T) {
+	for _, key := range []string{"CT-1", "CT-123", "A1_B-90"} {
+		if err := CheckKey(key); err != nil {
+			t.Errorf("%s: %v", key, err)
+		}
+	}
+	for _, key := range []string{"", "ct-1", "123", "CT-0", "CT-1 ", "CT-1\n"} {
+		checkErr(t, CheckKey(key), false, "like CT-123")
+	}
+}
+
 func TestNew(t *testing.T) {
 	const site, me = "https://company.atlassian.net", "me@company.com"
 	for _, tc := range []struct{ name, url, email, token, want string }{
