@@ -38,6 +38,7 @@ type Project struct {
 	running  map[string]bool
 	cancels  map[string]context.CancelFunc
 	stopped  chan struct{} // closed and replaced whenever a task stops
+	process  int64         // this run's row in the store while tracked, else 0
 	log      *ring
 	wake     chan struct{}
 	wg       sync.WaitGroup
@@ -144,6 +145,7 @@ func (p *Project) Wake() {
 
 // Run schedules until ctx is done, then waits for running tasks to stop.
 func (p *Project) Run(ctx context.Context) {
+	defer p.Track()()
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {

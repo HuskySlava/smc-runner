@@ -177,6 +177,7 @@ func run(cfgPath, dir, id string) error {
 	if t == nil {
 		return fmt.Errorf("no task %s in %s", id, filepath.Join(config.SMCDir(sp.Dir()), "tasks"))
 	}
+	defer sp.Track()()
 	p := &project{cfg: sp.Cfg, store: sp.Store}
 	e := sp.Engine
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
