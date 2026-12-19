@@ -14,7 +14,7 @@
   <span class="grow"></span>
   <span id="needs-count" data-live><a href="/" class="inbox-link {{if .NeedsMe}}hot{{end}}">{{if .NeedsMe}}{{.NeedsMe}} need{{if eq .NeedsMe 1}}s{{end}} you{{else}}nothing needs you{{end}}</a></span>
 </header>
-<main>
+<main{{if .Wide}} class="wide"{{end}}>
 {{if .Flash}}<p class="flash">{{.Flash}}</p>{{end}}
 {{if .Error}}<p class="flash err">{{.Error}}</p>{{end}}
 {{end}}

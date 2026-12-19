@@ -91,6 +91,7 @@ type page struct {
 	Crumbs  []crumb
 	Data    any
 	NeedsMe int
+	Wide    bool // use more of a wide window
 }
 
 type crumb struct{ Name, URL string }
@@ -197,7 +198,7 @@ func (s *Server) addProject(w http.ResponseWriter, r *http.Request) {
 
 type projectData struct {
 	Snap      scheduler.Snapshot
-	Levels    []int
+	Gantt     ganttData
 	Approvals string
 }
 
@@ -216,22 +217,18 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 	}
 	snap := p.Snapshot()
 	scheduler.SortByDepth(snap.Tasks)
-	max := 0
-	for _, v := range snap.Tasks {
-		if v.Depth > max {
-			max = v.Depth
-		}
-	}
-	levels := make([]int, max+1)
-	for i := range levels {
-		levels[i] = i
+	pg := page{Title: snap.Name, Crumbs: []crumb{{snap.Name, ""}}, Wide: true}
+	tl, err := p.Timeline()
+	if err != nil {
+		pg.Error = "can't load the timeline: " + err.Error() // the tasks still show, without bars
 	}
 	if len(snap.Log) > 40 {
 		snap.Log = snap.Log[len(snap.Log)-40:]
 	}
-	d := projectData{Snap: snap, Levels: levels,
-		Approvals: "plan " + p.Cfg.Approvals.Plan + ", code " + p.Cfg.Approvals.Code}
-	s.render(w, r, "project.html", page{Title: snap.Name, Crumbs: []crumb{{snap.Name, ""}}, Data: d})
+	ap := p.Cfg.Approvals
+	pg.Data = projectData{Snap: snap, Approvals: "plan " + ap.Plan + ", code " + ap.Code,
+		Gantt: buildGantt(snap.Name, snap.Tasks, tl, ap.Plan == "auto", ap.Code == "auto", time.Now())}
+	s.render(w, r, "project.html", pg)
 }
 
 // ---- task ----
