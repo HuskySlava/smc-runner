@@ -58,6 +58,23 @@ func TestRepoHost(t *testing.T) {
 	}
 }
 
+func TestJiraStatuses(t *testing.T) {
+	for _, c := range []struct{ yaml, start, review, merged string }{
+		{"", "In Progress", "In Review", "off"},
+		{"jira: {start_status: ' Doing ', review_status: QA, merged_status: Done}\n", "Doing", "QA", "Done"},
+		{"jira: {start_status: off, review_status: \"off\", merged_status: OFF}\n", "off", "off", "off"},
+		{"jira: {review_status: ' '}\n", "In Progress", "In Review", "off"},
+	} {
+		p, err := LoadProject(writeProject(t, "repos: {}\n"+c.yaml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j := p.Jira; j.StartStatus != c.start || j.ReviewStatus != c.review || j.MergedStatus != c.merged {
+			t.Errorf("%q: got %+v", c.yaml, j)
+		}
+	}
+}
+
 func TestLoadGlobalMissing(t *testing.T) {
 	g, err := LoadGlobal(filepath.Join(t.TempDir(), "nope.yaml"))
 	if err != nil || g.Claude.Bin != "claude" || g.Limits.UsagePauseAt != 0.6 || g.Limits.MaxParallel != 3 {

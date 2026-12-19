@@ -74,7 +74,16 @@ type Project struct {
 		CodeFix    int `yaml:"code_fix"`    // default 3
 	} `yaml:"retries"`
 	MaxParallel int `yaml:"max_parallel"` // 0 = only the global limit
+	// Where a task's linked Jira issue goes as the task moves; Off = don't move.
+	Jira struct {
+		StartStatus  string `yaml:"start_status"`  // coding starts; default "In Progress"
+		ReviewStatus string `yaml:"review_status"` // the PR is ready for me; default "In Review"
+		MergedStatus string `yaml:"merged_status"` // after the merge; default Off
+	} `yaml:"jira"`
 }
+
+// Off as a Jira status means: don't move the issue.
+const Off = "off"
 
 // Step names.
 const (
@@ -155,6 +164,9 @@ func LoadProject(dir string) (*Project, error) {
 	if p.Retries.CodeFix <= 0 {
 		p.Retries.CodeFix = 3
 	}
+	p.Jira.StartStatus = jiraStatus(p.Jira.StartStatus, "In Progress")
+	p.Jira.ReviewStatus = jiraStatus(p.Jira.ReviewStatus, "In Review")
+	p.Jira.MergedStatus = jiraStatus(p.Jira.MergedStatus, Off)
 	if p.Steps == nil {
 		p.Steps = map[string]Step{}
 	}
@@ -187,6 +199,17 @@ func LoadProject(dir string) (*Project, error) {
 		}
 	}
 	return p, nil
+}
+
+func jiraStatus(v, def string) string {
+	v = strings.TrimSpace(v)
+	switch {
+	case v == "":
+		return def
+	case strings.EqualFold(v, Off):
+		return Off
+	}
+	return v
 }
 
 func readYAML(path string, v any) error {

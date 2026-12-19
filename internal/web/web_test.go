@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,7 +81,7 @@ func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
-		Claude: stubClaude{}, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Jira: stubJira{}, Usage: usage,
+		Claude: stubClaude{}, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Jira: &stubJira{}, Usage: usage,
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -204,14 +205,63 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.Done)
 }
 
-// stubJira knows CT-1; for any other key Jira is down.
-type stubJira struct{}
+// stubJira knows CT-1, which can't move, and CT-3, which moves once and then
+// can't be reached. For any other key Jira is down.
+type stubJira struct{ moved atomic.Bool }
 
-func (stubJira) Issue(_ context.Context, key string) (*jira.Issue, error) {
-	if key != "CT-1" {
+func (j *stubJira) Issue(_ context.Context, key string) (*jira.Issue, error) {
+	st := jira.Status{Name: "In Progress", Category: "indeterminate"}
+	switch {
+	case key == "CT-3" && !j.moved.Load():
+		st = jira.Status{Name: "To Do", Category: "new"}
+	case key != "CT-1":
 		return nil, fmt.Errorf("%w: %s: HTTP 503", jira.ErrUnavailable, key)
 	}
-	return &jira.Issue{Key: key, Summary: "T", Status: jira.Status{Name: "In Progress"}, URL: "https://jira.example/browse/CT-1"}, nil
+	return &jira.Issue{Key: key, Summary: "T", Status: st, URL: "https://jira.example/browse/" + key}, nil
+}
+
+func (j *stubJira) Transitions(context.Context, string) ([]jira.Transition, error) { return nil, nil }
+
+func (j *stubJira) Move(_ context.Context, key, status string) error {
+	if key == "CT-3" {
+		j.moved.Store(true)
+		return nil
+	}
+	return fmt.Errorf("jira %s can't move to %q; it can move to: Blocked, Done", key, status)
+}
+
+func TestJiraMovesOnTaskPage(t *testing.T) {
+	_, h, hub := setup(t)
+	p := hub.Project("shop")
+	want := map[string][]string{
+		"J": {"warning: jira CT-1 can&#39;t move to &#34;In Review&#34;; it can move to: Blocked, Done"},
+		"K": {"CT-3: To Do → In Progress", "Jira move is waiting, trying again by itself: "},
+	}
+	for id, key := range map[string]string{"J": "CT-1", "K": "CT-3"} {
+		os.WriteFile(filepath.Join(config.SMCDir(p.Dir()), "tasks", id+".md"), []byte("---\nid: "+id+"\ntitle: T\nrepo: app\njira: "+key+"\n---\n"), 0o644)
+	}
+	for id := range want {
+		waitState(t, hub, id, state.PlanApproval)
+		if err := p.Decide(id, true, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, texts := range want {
+		waitState(t, hub, id, state.CodeApproval)
+		for _, text := range texts {
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				_, body := get(t, h, "/p/shop/t/"+id)
+				if strings.Contains(body, text) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("missing %q:\n%s", text, body)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}
 }
 
 func TestJiraOnTaskPage(t *testing.T) {

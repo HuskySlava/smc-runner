@@ -33,7 +33,7 @@ projects:
 
 ### Jira (optional)
 
-Lets a task link to a Jira issue, so the AI gets the issue's title and description. smc only reads Jira. Jira Cloud only.
+Lets a task link to a Jira issue, so the AI gets the issue's title and description, and [moves the issue](#moving-the-issue) as the task moves. Jira Cloud only.
 
 1. Create an API token at [id.atlassian.com](https://id.atlassian.com) > Security.
 2. Export it in the shell or service that runs smc: `export SMC_JIRA_TOKEN=...`. Don't put it in a config file; smc won't read it from there.
@@ -49,9 +49,30 @@ smc jira add CT-123 --repo backend   # writes .smc/tasks/CT-123.md
 `--repo` can be left out if the project has one repo; `--project <dir>` picks another project folder. Or add `jira: CT-123` to the header of any task file. A linked task may have an empty body. If the body and the issue disagree, the AI is told that the task file wins.
 
 - **When it's read:** when planning starts. Every later step uses that saved copy.
-- **Edits in Jira:** smc looks again about every 5 minutes. If the title or description changed and the task isn't coded yet, it is re-planned; after that, the task page only shows a note. The page also shows the issue's status until the task is merged. (`smc run <project> <task>` reads the issue only when it plans.)
+- **Edits in Jira:** smc looks again about every 5 minutes. If the title or description changed and the task isn't coded yet, it is re-planned; after that, the task page only shows a note. The page also shows the issue's status until the task is merged. (`smc run <project> <task>` looks for edits only when it plans.)
 - **Jira is down:** a task that isn't planned yet waits and tries again by itself. Planned tasks carry on with the saved copy.
 - **Anything you must fix** (no config, bad token, wrong key, no access): a task that isn't coded yet goes to "needs you" with the reason. Fix it, then retry. Changes to the `jira:` block work right away, but a new `SMC_JIRA_TOKEN` needs an smc restart before you retry.
+
+#### Moving the issue
+
+smc moves the linked issue at three points. The statuses are set per project, in `project.yaml`. These are the defaults:
+
+```yaml
+jira:
+  start_status: In Progress   # when coding starts (not planning)
+  review_status: In Review    # when the AI review approved the PR, also if you skip your own gate
+  merged_status: "off"        # after the merge
+```
+
+Use your board's status names (upper or lower case doesn't matter), or `"off"` for no move. Restart smc after a change. Turning a move on later doesn't move the issues of tasks that already passed that point.
+
+**The token acts as you, so the moves show up in Jira under your name.**
+
+- **Once per task:** fix rounds, declines, retries and restarts never move the issue again.
+- **Never back:** the start move only happens from a "to do" kind of status, and the review move never from a "done" kind. smc can't tell the order of the statuses in between: an issue you already put in "QA", say, goes to "In Review".
+- **Several tasks on one issue** (in the same project, one per repo): it moves to the start status when the first one starts coding, to the review status when all got that far, and to the merged status when all are merged. Cancelled tasks don't count. While a task file can't be read, the last two wait.
+- **The board doesn't allow the move:** the task page shows a warning with the statuses the issue can move to. smc doesn't try again, so move it by hand.
+- **Jira is down or can't be read:** the task carries on and its page shows a note. smc keeps trying, also after a restart.
 
 ### Bitbucket Cloud
 

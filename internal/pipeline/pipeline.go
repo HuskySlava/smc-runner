@@ -183,6 +183,7 @@ func (e *Engine) startCoding(s *state.Task) error {
 		return stuck("update worktree to %s: %v %v", e.Proj.BaseBranch, files, err)
 	}
 	s.State = state.Coding
+	s.Reach(state.StageCoding)
 	return nil
 }
 
@@ -524,6 +525,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 		}
 		s.ReadyAt = e.Now()
 		s.State = state.CodeApproval
+		s.Reach(state.StageReview)
 		return nil
 	}
 	s.CodeRounds++
@@ -669,6 +671,7 @@ func (e *Engine) cleanup(t *task.Task, s *state.Task) {
 	}
 	git.Fetch(repo)
 	s.State = state.Done
+	s.Reach(state.StageMerged)
 }
 
 // catchUp merges the latest main into the task branch after another task
