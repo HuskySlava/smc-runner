@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"smc-runner/internal/claude"
+	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
-	"smc-runner/internal/github"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -37,12 +37,13 @@ func (stubClaude) Run(_ context.Context, st claude.Step) (*claude.Result, error)
 
 type stubHost struct{}
 
+func (stubHost) Check() error { return nil }
 func (stubHost) CreateDraftPR(string, string, string, string, string) (int, string, bool, error) {
 	return 1, "https://github.com/x/y/pull/1", true, nil
 }
 func (stubHost) Comment(string, int, string) error { return nil }
 func (stubHost) MarkReady(string, int) error       { return nil }
-func (stubHost) HumanComments(string, int, time.Time) ([]github.Comment, error) {
+func (stubHost) HumanComments(string, int, time.Time) ([]codehost.Comment, error) {
 	return nil, nil
 }
 func (stubHost) Mergeable(string, int) (bool, string, error)   { return true, "", nil }
@@ -71,13 +72,13 @@ func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 	git.Run(repo, "push", "-q", "origin", "main")
 	smc := config.SMCDir(proj)
 	os.MkdirAll(filepath.Join(smc, "tasks"), 0o755)
-	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {}\n"), 0o644)
+	os.WriteFile(filepath.Join(smc, "project.yaml"), []byte("repos:\n  app: {host: github}\n"), 0o644)
 	os.WriteFile(filepath.Join(smc, "tasks", "A.md"), []byte("---\nid: A\ntitle: First <b>\nrepo: app\n---\nDo A\n"), 0o644)
 	os.WriteFile(filepath.Join(smc, "tasks", "B.md"), []byte("---\nid: B\ntitle: Second\nrepo: app\ndepends_on: [A]\n---\nDo B\n"), 0o644)
 
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
-		Claude: stubClaude{}, Host: stubHost{}, Usage: usage,
+		Claude: stubClaude{}, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Usage: usage,
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -166,6 +167,12 @@ func TestPagesAndApproval(t *testing.T) {
 	}
 	waitState(t, hub, "A", state.CodeApproval)
 	waitState(t, hub, "B", state.PlanApproval) // planned ahead
+
+	// The PR gate doesn't name a host: the repo may be on any.
+	_, body = get(t, h, "/p/shop/t/A")
+	if !strings.Contains(body, "Review it here") || strings.Contains(body, "Review it on GitHub") {
+		t.Fatalf("PR gate wording:\n%s", body)
+	}
 
 	// Logs list and log view (the stub doesn't write logs; the real runner does).
 	logDir := pipeline.LogDir(hub.Project("shop").Dir(), "A")

@@ -11,7 +11,7 @@ Tasks without dependencies run in parallel. A task is planned once its blockers'
 
 ```
 <project>/            # this folder
-  <repo-a>/           # each subfolder is a git repo with an origin on GitHub
+  <repo-a>/           # each subfolder is a git repo with an origin on a code host (only GitHub works for now)
   <repo-b>/
   .smc/
     project.yaml      # you write this
@@ -24,7 +24,7 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 
 ## Wizard steps
 
-1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check `git -C <dir> remote get-url origin` is on GitHub and find the default branch. Tell the human what you found.
+1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. Only GitHub works for now; Bitbucket is recognized but not supported yet. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
 2. **Checks per repo.** Propose the commands that must pass before a PR opens, based on what's there:
    - `go.mod` → `go test ./...`, `go vet ./...`
    - `package.json` → the `test`, `lint` and `typecheck` scripts that exist, e.g. `npm test`, `npm run lint`
@@ -49,6 +49,7 @@ repos:                                  # keys = subfolder names; every task's r
       - go test ./...
       - go vet ./...
   frontend:
+    host: github                        # optional: github | bitbucket; set it only when origin is an SSH alias
     checks:
       - npm test
       - npm run lint
@@ -101,7 +102,7 @@ Done when: a test shows the 6th attempt within a minute gets 429.
 
 ## Validate
 
-Run `smc check <project dir>`. It prints `ok` or a list of problems: a repo folder that isn't a git repo or has no `origin/<base_branch>`, a broken task header, a missing field, a repo not in project.yaml, an unknown dependency or a cycle. Fix them and run it again.
+Run `smc check <project dir>`. It prints `ok` or a list of problems: a repo folder that isn't a git repo or has no `origin/<base_branch>`, a code host that is unknown, not supported yet or not logged in, a broken task header, a missing field, a repo not in project.yaml, an unknown dependency or a cycle. Fix them and run it again.
 
 ## Later changes
 

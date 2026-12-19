@@ -22,8 +22,10 @@ import (
 	"time"
 
 	"smc-runner/internal/claude"
+	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/github"
+	"smc-runner/internal/jira"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -35,7 +37,7 @@ const usage = `smc - run coding tasks through Claude Code
 
   smc init    <project-dir>             create <project-dir>/.smc with a sample config
   smc status  <project-dir>             list tasks and their state
-  smc check   <project-dir>             validate project.yaml, repos and task files
+  smc check   <project-dir>             validate project.yaml, repos, code hosts and task files
   smc show    <project-dir> <task-id>   one task: state, PR, plan, runs
   smc run     <project-dir> [task-id]   run the whole gantt (or one task); waits at approvals
   smc serve   [-addr host:port]         run every project in the global config, with the web page
@@ -44,6 +46,7 @@ const usage = `smc - run coding tasks through Claude Code
   smc decline [-m msg] <project-dir> <task-id>
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
   smc cancel  <project-dir> <task-id>
+  smc jira    <KEY>                     show a Jira issue and where it can move (changes nothing)
 
 Flags go before the arguments. Global config: ` + "%s" + `
 `
@@ -68,7 +71,7 @@ func main() {
 	case "status":
 		err = need(args, 1, func() error { return status(args[0]) })
 	case "check":
-		err = need(args, 1, func() error { return check(args[0]) })
+		err = need(args, 1, func() error { return check(args[0], hosts()) })
 	case "show":
 		err = need(args, 2, func() error { return show(args[0], args[1]) })
 	case "run":
@@ -103,6 +106,8 @@ func main() {
 		err = need(args, 2, func() error { return retry(args[0], args[1], *msg) })
 	case "cancel":
 		err = need(args, 2, func() error { return cancel(args[0], args[1]) })
+	case "jira":
+		err = need(args, 1, func() error { return jiraIssue(*cfgPath, args[0], os.Stdout) })
 	default:
 		fmt.Fprintf(os.Stderr, usage, config.GlobalPath())
 		os.Exit(2)
@@ -151,11 +156,16 @@ func (p *project) task(id string) (*task.Task, error) {
 	return nil, fmt.Errorf("no task %s in %s", id, filepath.Join(config.SMCDir(p.cfg.Dir), "tasks"))
 }
 
+// hosts are the supported code hosts.
+func hosts() codehost.Hosts {
+	return codehost.Hosts{codehost.GitHub: github.GH{}}
+}
+
 // shared builds the engine settings every project shares.
 func shared(g *config.Global, out io.Writer) scheduler.Shared {
 	return scheduler.Shared{
 		Claude: claude.Runner{Bin: g.Claude.Bin, Env: g.Claude.Env},
-		Host:   github.GH{},
+		Hosts:  hosts(),
 		Usage:  &pipeline.Usage{PauseAt: g.Limits.UsagePauseAt},
 		Slots:  []pipeline.Limiter{pipeline.NewLimiter(g.Limits.MaxParallel)},
 		Out:    out,
@@ -372,7 +382,7 @@ func status(dir string) error {
 }
 
 // check validates a project without touching its state, for setup.
-func check(dir string) error {
+func check(dir string, hosts codehost.Hosts) error {
 	cfg, err := config.LoadProject(dir)
 	if err != nil {
 		return err
@@ -381,7 +391,14 @@ func check(dir string) error {
 	if len(cfg.Repos) == 0 {
 		bad = append(bad, "project.yaml: no repos")
 	}
+	names := make([]string, 0, len(cfg.Repos))
 	for name := range cfg.Repos {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	checked := map[string]bool{} // each host is checked once
+	var hostBad []string
+	for _, name := range names {
 		rd := filepath.Join(cfg.Dir, name)
 		if _, err := os.Stat(filepath.Join(rd, ".git")); err != nil {
 			bad = append(bad, fmt.Sprintf("repo %s: %s is not a git repo", name, rd))
@@ -389,11 +406,21 @@ func check(dir string) error {
 		}
 		if _, err := git.Run(rd, "remote", "get-url", "origin"); err != nil {
 			bad = append(bad, fmt.Sprintf("repo %s: no origin remote", name))
+		} else if hn, err := codehost.Name(rd, cfg.Repos[name].Host); err != nil {
+			bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
+		} else if h, err := hosts.Get(hn); err != nil {
+			bad = append(bad, fmt.Sprintf("repo %s: %v", name, err))
+		} else if !checked[hn] {
+			checked[hn] = true
+			if err := h.Check(); err != nil {
+				hostBad = append(hostBad, fmt.Sprintf("%s: %v", hn, err))
+			}
 		}
 		if _, err := git.Run(rd, "rev-parse", "--verify", "-q", "origin/"+cfg.BaseBranch); err != nil {
 			bad = append(bad, fmt.Sprintf("repo %s: no origin/%s (fetch it, or set base_branch)", name, cfg.BaseBranch))
 		}
 	}
+	bad = append(bad, hostBad...)
 	tasks, err := task.LoadDir(filepath.Join(config.SMCDir(cfg.Dir), "tasks"))
 	if err != nil {
 		for _, e := range strings.Split(err.Error(), "\n") {
@@ -458,6 +485,37 @@ func show(dir, id string) error {
 	return w.Flush()
 }
 
+// jiraIssue prints an issue and the statuses it can move to. It only reads.
+func jiraIssue(cfgPath, key string, out io.Writer) error {
+	g, err := config.LoadGlobal(cfgPath)
+	if err != nil {
+		return err
+	}
+	c, err := jira.New(g.Jira.URL, g.Jira.Email)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	is, err := c.Issue(ctx, key)
+	if err != nil {
+		return err
+	}
+	ts, err := c.Transitions(ctx, key)
+	if err != nil {
+		return err
+	}
+	moves := "none"
+	if len(ts) > 0 {
+		moves = strings.Join(jira.Targets(ts), ", ")
+	}
+	fmt.Fprintf(out, "%s - %s\nstatus:      %s (%s)\nlink:        %s\ncan move to: %s\n",
+		is.Key, is.Summary, is.Status.Name, is.Status.Category, is.URL, moves)
+	if is.Description != "" {
+		fmt.Fprintf(out, "\n%s\n", is.Description)
+	}
+	return nil
+}
+
 //go:embed guide.md
 var guide []byte
 
@@ -470,6 +528,7 @@ repos:
     checks:
       - go test ./...
       - go vet ./...
+    # host: github   # only if origin is an SSH alias, e.g. git@work-github:me/repo.git
 
 approvals:
   plan: manual   # or auto
