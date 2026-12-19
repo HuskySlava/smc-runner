@@ -34,7 +34,7 @@ type Engine struct {
 	Claude Claude
 	Hosts  codehost.Hosts
 	Jira   Jira      // nil = not configured
-	Out   io.Writer // progress lines
+	Out    io.Writer // progress lines
 	Usage  *Usage    // shared by all projects; nil = no pausing
 	Slots  []Limiter // AI steps wait for a slot in each (global, project)
 
