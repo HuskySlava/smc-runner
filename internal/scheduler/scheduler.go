@@ -146,12 +146,15 @@ func Open(dir string, sh Shared) (*Project, error) {
 	st.OnChange = p.changed
 	e := &pipeline.Engine{
 		Proj: cfg, Store: st, Claude: sh.Claude, Hosts: sh.Hosts, Jira: sh.Jira, Usage: sh.Usage,
-		Slots: append([]pipeline.Limiter(nil), sh.Slots...), Lookup: p.lookup, Sleep: sh.Sleep, Now: sh.Now,
+		Lookup: p.lookup, Sleep: sh.Sleep, Now: sh.Now,
 		OnStep: p.changed,
 	}
+	// The project's own limit comes first: a step that waits for it must not
+	// hold a global slot that another project could use.
 	if cfg.MaxParallel > 0 {
 		e.Slots = append(e.Slots, pipeline.NewLimiter(cfg.MaxParallel))
 	}
+	e.Slots = append(e.Slots, sh.Slots...)
 	out := sh.Out
 	e.Out = writerFunc(func(b []byte) (int, error) {
 		for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {

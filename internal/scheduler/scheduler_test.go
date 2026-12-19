@@ -441,6 +441,39 @@ func TestUnsupportedHostLeavesOtherReposAlone(t *testing.T) {
 	}
 }
 
+// Steps that wait for the project's own limit must leave the global slots to
+// other projects.
+func TestProjectLimitLeavesGlobalSlots(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": "", "B": "", "C": ""})
+	cfg := filepath.Join(config.SMCDir(proj), "project.yaml")
+	b, _ := os.ReadFile(cfg)
+	if err := os.WriteFile(cfg, append(b, "max_parallel: 1\n"...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	global := pipeline.NewLimiter(3)
+	sh.Slots = []pipeline.Limiter{global}
+	fc.delay = 300 * time.Millisecond
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.Tick(context.Background())
+	for deadline := time.Now().Add(10 * time.Second); fc.inFlight.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no step started")
+		}
+	}
+	time.Sleep(50 * time.Millisecond) // the other two reach their wait
+	if n := global.InUse(); n != 1 {
+		t.Fatalf("%d global slots taken while one step runs, want 1", n)
+	}
+	settle(t, p)
+	if fc.maxSeen.Load() != 1 {
+		t.Fatalf("%d steps at once, want 1", fc.maxSeen.Load())
+	}
+}
+
 func TestHubSharesGlobalLimit(t *testing.T) {
 	var dirs []string
 	var fc *fakeClaude

@@ -36,7 +36,7 @@ type Engine struct {
 	Jira   Jira      // nil = not configured
 	Out    io.Writer // progress lines
 	Usage  *Usage    // shared by all projects; nil = no pausing
-	Slots  []Limiter // AI steps wait for a slot in each (global, project)
+	Slots  []Limiter // AI steps wait for a slot in each, in order: the narrowest limit first
 
 	// Lookup finds another task of the project (for blockers). nil = no
 	// dependencies (single-task mode).
