@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,8 @@ type fakeHost struct {
 	comments                 []string
 	subject                  string
 	human                    []codehost.Comment
+	byHand                   bool  // the PR was merged outside the tool
+	mergeableErr             error // Mergeable fails with it
 }
 
 func (h *fakeHost) Check() error { return nil }
@@ -80,7 +83,10 @@ func (h *fakeHost) HumanComments(string, int, time.Time) ([]codehost.Comment, er
 	return h.human, nil
 }
 func (h *fakeHost) Mergeable(string, int) (bool, string, error) {
-	if h.merged > 0 {
+	if h.mergeableErr != nil {
+		return false, "", h.mergeableErr
+	}
+	if h.merged > 0 || h.byHand {
 		return false, "MERGED/UNKNOWN/UNKNOWN", nil
 	}
 	return true, "OPEN/MERGEABLE/CLEAN", nil
@@ -248,7 +254,10 @@ func TestChecksFailThenFix(t *testing.T) {
 func TestChecksDontGetSecrets(t *testing.T) {
 	v := newEnv(t, nil)
 	t.Setenv(secret.JiraToken, "tok-should-not-leak")
+	t.Setenv(secret.BitbucketToken, "tok-should-not-leak")
 	t.Setenv("SMC_TEST_PLAIN", "still-here")
+	var said strings.Builder
+	v.e.Out, v.e.Now = &said, time.Now
 	dir := t.TempDir()
 	out, err := v.e.runCheck("SA-1", dir, "env")
 	if err != nil {
@@ -260,12 +269,17 @@ func TestChecksDontGetSecrets(t *testing.T) {
 	}
 	log, _ := os.ReadFile(logs[0])
 	for _, s := range []string{out, string(log)} {
-		if strings.Contains(s, secret.JiraToken) || strings.Contains(s, "tok-should-not-leak") {
-			t.Errorf("token reached the check:\n%s", s)
+		for _, bad := range []string{secret.JiraToken, secret.BitbucketToken, "tok-should-not-leak"} {
+			if strings.Contains(s, bad) {
+				t.Errorf("%s reached the check:\n%s", bad, s)
+			}
 		}
 		if !strings.Contains(s, "SMC_TEST_PLAIN=still-here") || !strings.Contains(s, "PWD="+dir) {
 			t.Errorf("the rest of the environment should stay:\n%s", s)
 		}
+	}
+	if strings.Contains(said.String(), "tok-should-not-leak") {
+		t.Errorf("token in the progress lines:\n%s", said.String())
 	}
 }
 
@@ -636,6 +650,43 @@ func TestRestartAfterMergeFinishes(t *testing.T) {
 	s = v.advance(t, state.Done)
 	if v.host.merged != before {
 		t.Fatalf("must not merge twice")
+	}
+}
+
+func TestMergedByHandFinishes(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+	v.fc.byStep["commit_message"] = func(claude.Step, int) *claude.Result {
+		v.host.byHand = true
+		return structured(map[string]string{"summary": "Added the flag."})
+	}
+	s := v.advance(t, state.Done)
+	if v.host.merged != 0 {
+		t.Fatal("must not merge a merged PR")
+	}
+	if _, err := os.Stat(s.Worktree); !os.IsNotExist(err) {
+		t.Fatal("worktree should be removed")
+	}
+}
+
+func TestUnreadablePRIsNotPushedTo(t *testing.T) {
+	v := newEnv(t, nil)
+	v.e.Proj.Approvals.Plan = "auto"
+	v.advance(t, state.CodeApproval)
+	pushToMain(t, v, "unrelated.txt", "x\n") // would be merged in and pushed
+	repo := v.e.repoDir(v.t)
+	before, err := git.Run(repo, "ls-remote", "origin", "refs/heads/smc/SA-1")
+	if err != nil || before == "" {
+		t.Fatalf("branch on origin: %q %v", before, err)
+	}
+	v.host.mergeableErr = errors.New("no network")
+	v.decide(state.CodeApproval, true, "")
+	s := v.advance(t, state.NeedsMe)
+	if s.StuckFrom != state.Merging || !strings.Contains(s.Reason, "check PR: no network") {
+		t.Fatalf("from %s, reason %q", s.StuckFrom, s.Reason)
+	}
+	if after, _ := git.Run(repo, "ls-remote", "origin", "refs/heads/smc/SA-1"); after != before {
+		t.Fatalf("pushed: %s → %s", before, after)
 	}
 }
 

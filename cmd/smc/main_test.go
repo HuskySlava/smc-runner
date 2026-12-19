@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"smc-runner/internal/bitbucket"
 	"smc-runner/internal/codehost"
 	"smc-runner/internal/config"
 	"smc-runner/internal/git"
@@ -80,6 +81,51 @@ func TestCheckReportsHosts(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in:\n%v", want, err)
 		}
+	}
+}
+
+func TestCheckBitbucket(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("smc check must only read, got %s", r.Method)
+		}
+		if !strings.HasPrefix(r.URL.Path, "/repositories/ws/a") {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		io.WriteString(w, "{}")
+	}))
+	defer srv.Close()
+	t.Setenv(secret.BitbucketToken, "tok-should-not-leak")
+	hosts := codehost.Hosts{codehost.Bitbucket: bitbucket.Cloud{Email: "me@company.com", Base: srv.URL}}
+
+	if err := check(newProject(t, "repos:\n  a: {}\n", map[string]string{"a": "git@bitbucket.org:ws/a.git"}), hosts); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := newProject(t, "repos:\n  a: {}\n  b: {}\n", map[string]string{
+		"a": "git@bitbucket.org:ws/a.git", "b": "git@bitbucket.org:ws/b.git",
+	})
+	err := check(dir, hosts)
+	if err == nil || !strings.Contains(err.Error(), "1 problem(s)") || !strings.Contains(err.Error(), "repo b: bitbucket: repo or PR not found") {
+		t.Errorf("unreadable repo: %v", err)
+	}
+
+	t.Setenv(secret.BitbucketToken, "")
+	err = check(dir, hosts)
+	if err == nil || !strings.Contains(err.Error(), "1 problem(s)") || !strings.Contains(err.Error(), "bitbucket: SMC_BITBUCKET_TOKEN is not set") {
+		t.Errorf("missing token: %v", err)
+	}
+}
+
+func TestHosts(t *testing.T) {
+	g := &config.Global{}
+	g.Jira.Email = "me@company.com"
+	h, err := hosts(g).Get(codehost.Bitbucket)
+	if err != nil || h != (bitbucket.Cloud{Email: "me@company.com"}) {
+		t.Fatalf("got %+v %v", h, err)
+	}
+	if _, err := hosts(g).Get(codehost.GitHub); err != nil {
+		t.Fatal(err)
 	}
 }
 

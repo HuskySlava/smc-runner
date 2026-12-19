@@ -45,6 +45,11 @@ type Host interface {
 	SquashMerge(dir string, number int, subject, body string) error
 }
 
+// RepoChecker is implemented by hosts that can also check access to one repo.
+type RepoChecker interface {
+	CheckRepo(dir string) error
+}
+
 // Hosts maps host names to their clients.
 type Hosts map[string]Host
 
@@ -74,7 +79,8 @@ const fix = "(set host: github or host: bitbucket for the repo in project.yaml)"
 // Detect tells the host name from an origin address. Errors never carry the
 // whole address: it can hold a token, and they are shown on the web page.
 func Detect(origin string) (string, error) {
-	host := strings.ToLower(hostname(origin))
+	host, _ := split(origin)
+	host = strings.ToLower(host)
 	switch host {
 	case "github.com", "www.github.com", "ssh.github.com":
 		return GitHub, nil
@@ -86,21 +92,36 @@ func Detect(origin string) (string, error) {
 	return "", fmt.Errorf("unknown code host %q %s", host, fix)
 }
 
-// hostname takes the host out of a URL or a [user@]host:path address; "" if
-// there is none (a local path).
-func hostname(origin string) string {
+// RepoPath returns the repo's path on its host (like "me/repo"), taken from
+// origin. Like Detect, its errors never carry the address.
+func RepoPath(dir string) (string, error) {
+	origin, err := git.Run(dir, "remote", "get-url", "origin")
+	if err != nil {
+		return "", fmt.Errorf("read origin: %w", err)
+	}
+	host, path := split(origin)
+	path = strings.Trim(strings.TrimSuffix(strings.Trim(path, "/"), ".git"), "/")
+	if host == "" || path == "" {
+		return "", errors.New("can't tell the repo from origin: want an address like git@host:owner/repo.git")
+	}
+	return path, nil
+}
+
+// split takes the host and path out of a URL or a [user@]host:path address;
+// both are "" if there is no host (a local path).
+func split(origin string) (host, path string) {
 	if strings.Contains(origin, "://") {
 		u, err := url.Parse(origin)
-		if err != nil {
-			return ""
+		if err != nil || u.Hostname() == "" {
+			return "", ""
 		}
-		return u.Hostname()
+		return u.Hostname(), u.Path
 	}
-	host, _, ok := strings.Cut(origin, ":")
+	host, path, ok := strings.Cut(origin, ":")
 	if !ok || strings.Contains(host, "/") {
-		return ""
+		return "", ""
 	}
-	return host[strings.LastIndex(host, "@")+1:]
+	return host[strings.LastIndex(host, "@")+1:], path
 }
 
 // FilterHuman drops the tool's own comments and those not after since.
