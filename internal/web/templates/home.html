@@ -20,14 +20,14 @@
 </section>
 
 <section id="usage" data-live>
-  <h2>Usage <span class="muted small">(Max plan · pauses at {{pct .PauseAt}} · seen {{ago .SeenAt}})</span></h2>
-  {{if .Windows}}
+  <h2>Usage <span class="muted small">(Max plan · pauses at {{pct .Usage.PauseAt}} · seen {{ago .Usage.SeenAt}})</span></h2>
+  {{if .Usage.Windows}}
   <div class="meters">
-    {{range .Windows}}
+    {{range .Usage.Windows}}
     <div class="meter">
-      <div class="meter-head"><span>{{steps .Name}}</span><b>{{pct .Utilization}}</b></div>
-      <div class="bar"><div style="width: {{pctNum .Utilization}}%" class="{{if ge .Utilization $.Data.PauseAt}}hot{{end}}"></div></div>
-      <div class="muted small">resets {{when .ResetsAt}}</div>
+      <div class="meter-head"><span>{{windowName .Name}}</span><b>{{pct .Utilization}}</b></div>
+      {{template "usagebar" .}}
+      <div class="muted small">{{resets .ResetsAt}}</div>
     </div>
     {{end}}
   </div>

@@ -2,11 +2,34 @@
 {{with .Data}}
 <div class="title-row">
   <h1>{{.Snap.Name}}</h1>
-  <span class="muted small">{{.Snap.Dir}} · approvals: {{.Approvals}} · {{.Snap.Running}} running</span>
+  <span class="muted small">{{.Snap.Dir}} · approvals: {{.Approvals}}</span>
   <span class="grow"></span>
   <a href="/p/{{.Snap.Name}}/report">report</a>
 </div>
 {{with .Snap.LoadErr}}<p class="flash err">Task files: {{.}}</p>{{end}}
+
+<section id="summary" data-live>
+  {{with .Counts}}{{if .Total}}
+  <p class="counts">
+    <span>{{.Merged}} of {{.Total}} merged</span> ·
+    {{if .Cancelled}}<span>{{.Cancelled}} cancelled</span> ·{{end}}
+    <span>{{.Running}} running</span> ·
+    {{if .NeedYou}}<a class="badge you" href="/p/{{$.Data.Snap.Name}}/t/{{.FirstNeedsYou}}">{{.NeedYou}} need{{if eq .NeedYou 1}}s{{end}} you</a>{{else}}<span>0 need you</span>{{end}} ·
+    <span>{{.Waiting}} waiting</span> ·
+    <span>{{.NotStarted}} not started</span>
+  </p>
+  {{end}}{{end}}
+  {{with .Usage}}
+  <div class="usage-line">
+    {{range .Windows}}
+    <div class="window"><span>{{windowName .Name}}</span>{{template "usagebar" .}}<span>{{pct .Utilization}}{{with resets .ResetsAt}}, {{.}}{{end}}</span></div>
+    {{end}}
+    {{if .Windows}}<span class="muted small">{{if and (gt .PauseAt 0.0) (le .PauseAt 1.0)}}line = smc pauses at {{pct .PauseAt}} · {{end}}seen {{ago .SeenAt}}, updates when a Claude step finishes</span>
+    {{else}}<span class="muted">No usage reading yet. It comes when a Claude step finishes.</span>{{end}}
+  </div>
+  {{end}}
+</section>
+<section id="banners" data-live role="status">{{range .Banners}}{{template "banner" .}}{{end}}</section>
 
 <p class="muted" id="gantt-empty"{{if .Gantt.Tasks}} hidden{{end}}>No tasks. Add .md files to <code>{{.Snap.Dir}}/.smc/tasks/</code>; they show up here within seconds.</p>
 <section id="gantt"{{if not .Gantt.Tasks}} hidden{{end}}>

@@ -181,10 +181,8 @@ type homeData struct {
 	Inbox    []inboxItem
 	Projects []projectSummary
 	Errors   map[string]string
-	Windows  []pipeline.Window
+	Usage    usageData
 	Hits     []pipeline.LimitHit
-	SeenAt   time.Time
-	PauseAt  float64
 }
 
 type projectSummary struct {
@@ -210,10 +208,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 		d.Projects = append(d.Projects, sum)
 	}
 	d.Errors = s.Hub.Errors()
-	d.Windows, d.Hits, d.SeenAt = s.Usage.Snapshot()
-	if s.Usage != nil {
-		d.PauseAt = s.Usage.PauseAt
-	}
+	d.Usage, d.Hits = s.usage()
 	sort.Slice(d.Hits, func(i, j int) bool { return d.Hits[i].At.After(d.Hits[j].At) })
 	s.render(w, r, "home.html", page{Title: "smc", Data: d})
 }
@@ -240,7 +235,10 @@ func (s *Server) addProject(w http.ResponseWriter, r *http.Request) {
 
 type projectData struct {
 	Snap      scheduler.Snapshot
-	Gantt     ganttData
+	Counts    counts
+	Usage     usageData
+	Banners   []banner
+	Gantt    ganttData
 	Approvals string
 }
 
@@ -268,8 +266,14 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 		snap.Log = snap.Log[len(snap.Log)-40:]
 	}
 	ap := p.Cfg.Approvals
-	pg.Data = projectData{Snap: snap, Approvals: "plan " + ap.Plan + ", code " + ap.Code,
-		Gantt: buildGantt(snap.Name, snap.Tasks, tl, ap.Plan == "auto", ap.Code == "auto", time.Now())}
+	now := time.Now()
+	d := projectData{Snap: snap, Approvals: "plan " + ap.Plan + ", code " + ap.Code, Counts: countTasks(snap.Tasks),
+		Gantt: buildGantt(snap.Name, snap.Tasks, tl, ap.Plan == "auto", ap.Code == "auto", now)}
+	d.Usage, _ = s.usage()
+	if b := limitBanner(snap.Tasks, now); b != nil {
+		d.Banners = append(d.Banners, *b)
+	}
+	pg.Data = d
 	s.render(w, r, "project.html", pg)
 }
 

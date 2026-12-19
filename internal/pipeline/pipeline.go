@@ -889,12 +889,13 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 
 // waitForUsage sleeps while any usage window is at or over the pause level.
 func (e *Engine) waitForUsage(ctx context.Context, id string) error {
-	until, why := e.Usage.pauseUntil(e.Now())
+	until, key := e.Usage.pauseUntil(e.Now())
 	if until.IsZero() {
 		return nil
 	}
-	e.say("usage %s at or over %.0f%%; pausing until %s", why, e.Usage.PauseAt*100, until.Format("Jan 2 15:04"))
-	if err := e.pause(ctx, id, until, why+" over pause level"); err != nil {
+	name := WindowName(key)
+	e.say("usage %s at or over %.0f%%; pausing until %s", name, e.Usage.PauseAt*100, until.Format("Jan 2 15:04"))
+	if err := e.pause(ctx, id, until, name+" over pause level"); err != nil {
 		return err
 	}
 	e.Usage.clear()

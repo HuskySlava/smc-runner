@@ -26,10 +26,12 @@ import (
 	"smc-runner/internal/state"
 )
 
-type stubClaude struct{}
+type stubClaude struct {
+	rate *claude.RateLimitInfo // reported by every step; nil = none
+}
 
-func (stubClaude) Run(_ context.Context, st claude.Step) (*claude.Result, error) {
-	r := &claude.Result{SessionID: "s", Subtype: "success", Text: "## Goal\nThe plan"}
+func (c stubClaude) Run(_ context.Context, st claude.Step) (*claude.Result, error) {
+	r := &claude.Result{SessionID: "s", Subtype: "success", Text: "## Goal\nThe plan", RateLimit: c.rate}
 	switch {
 	case strings.Contains(st.JSONSchema, "verdict"):
 		r.Structured = []byte(`{"verdict":"approve","summary":"ok","comments":[]}`)
@@ -64,6 +66,11 @@ func setup(t *testing.T) (*Server, http.Handler, *scheduler.Hub) {
 
 func setupWith(t *testing.T, cl pipeline.Claude) (*Server, http.Handler, *scheduler.Hub) {
 	t.Helper()
+	return setupSleep(t, cl, func(context.Context, time.Duration) error { return nil })
+}
+
+func setupSleep(t *testing.T, cl pipeline.Claude, sleep func(context.Context, time.Duration) error) (*Server, http.Handler, *scheduler.Hub) {
+	t.Helper()
 	root := t.TempDir()
 	proj := filepath.Join(root, "shop")
 	repo := filepath.Join(proj, "app")
@@ -92,7 +99,7 @@ func setupWith(t *testing.T, cl pipeline.Claude) (*Server, http.Handler, *schedu
 	usage := &pipeline.Usage{PauseAt: 0.6}
 	hub := &scheduler.Hub{GlobalPath: filepath.Join(root, "config.yaml"), Shared: scheduler.Shared{
 		Claude: cl, Hosts: codehost.Hosts{codehost.GitHub: stubHost{}}, Jira: &stubJira{}, Usage: usage,
-		Sleep: func(context.Context, time.Duration) error { return nil },
+		Sleep: sleep,
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); hub.Wait() })
@@ -299,6 +306,95 @@ func TestProjectPage(t *testing.T) {
 			t.Fatalf("no load error:\n%s", body)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// section returns a live section of a page.
+func section(t *testing.T, body, id string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(body, `<section id="`+id+`" data-live`)
+	if !ok {
+		t.Fatalf("no section %s:\n%s", id, body)
+	}
+	text, _, _ := strings.Cut(rest, "</section>")
+	return text
+}
+
+func wantIn(t *testing.T, text string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestSummaryWithoutReading(t *testing.T) {
+	_, h, hub := setup(t)
+	waitState(t, hub, "A", state.PlanApproval)
+	_, body := get(t, h, "/p/shop")
+	strip := section(t, body, "summary")
+	wantIn(t, strip, "No usage reading yet", "0 of 2 merged", `href="/p/shop/t/A">1 needs you</a>`, "1 not started")
+	for _, bad := range []string{"0%", "cancelled", "seen", `class="bar"`} {
+		if strings.Contains(strip, bad) {
+			t.Fatalf("unexpected %q:\n%s", bad, strip)
+		}
+	}
+	if b := section(t, body, "banners"); strings.Contains(b, "<p") {
+		t.Fatalf("nothing is paused:\n%s", b)
+	}
+}
+
+func TestSummaryWithReading(t *testing.T) {
+	now := time.Now()
+	_, h, hub := setupWith(t, stubClaude{rate: &claude.RateLimitInfo{Status: "allowed", Windows: map[string]claude.Window{
+		"five_hour": {Utilization: 0.48, ResetsAt: now.Add(time.Hour).Unix()},
+		"seven_day": {Utilization: 0.21, ResetsAt: now.Add(72 * time.Hour).Unix()},
+	}}})
+	waitState(t, hub, "A", state.PlanApproval)
+	for path, id := range map[string]string{"/": "usage", "/p/shop": "summary"} {
+		_, body := get(t, h, path)
+		text := section(t, body, id)
+		wantIn(t, text, "5-hour limit", "Weekly", "48%", "21%", `class="mark" style="left: 60%"`, "just now",
+			"resets "+clock(now.Add(time.Hour), now), "resets "+clock(now.Add(72*time.Hour), now))
+		if strings.Contains(text, "hot") {
+			t.Fatalf("%s: below the pause level:\n%s", path, text)
+		}
+	}
+}
+
+func TestPausedBanner(t *testing.T) {
+	reset := time.Now().Add(time.Hour)
+	wake := make(chan struct{})
+	_, h, hub := setupSleep(t, stubClaude{rate: &claude.RateLimitInfo{Status: "allowed", Windows: map[string]claude.Window{
+		"five_hour": {Utilization: 0.7, ResetsAt: reset.Unix()},
+	}}}, func(ctx context.Context, _ time.Duration) error {
+		select {
+		case <-wake:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if w := hub.Project("shop").Engine.Waiting("A"); w != nil && !w.Until.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("A never paused")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, body := get(t, h, "/p/shop")
+	wantIn(t, section(t, body, "banners"), `<p class="banner idle">Paused by the Claude limit, continues at `+clock(reset, time.Now())+"</p>")
+	wantIn(t, section(t, body, "summary"), "0 running", "0 need you", "1 waiting", "1 not started", `class="hot"`)
+
+	close(wake)
+	waitState(t, hub, "A", state.PlanApproval)
+	_, body = get(t, h, "/p/shop")
+	if b := section(t, body, "banners"); strings.Contains(b, "Paused") {
+		t.Fatalf("the pause is over:\n%s", b)
 	}
 }
 

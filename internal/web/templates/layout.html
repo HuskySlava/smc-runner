@@ -27,4 +27,9 @@
 </html>
 {{end}}
 
+{{/* A usage window's bar, with a line where smc pauses. The number is next to it. */}}
+{{define "usagebar"}}<div class="bar" aria-hidden="true"><div style="width: {{pctNum .Utilization}}%"{{if and .PauseAt (ge .Utilization .PauseAt)}} class="hot"{{end}}></div>{{if and (gt .PauseAt 0.0) (le .PauseAt 1.0)}}<span class="mark" style="left: {{pctNum .PauseAt}}%"></span>{{end}}</div>{{end}}
+
+{{define "banner"}}<p class="banner {{.Class}}">{{.Text}}</p>{{end}}
+
 {{define "badge"}}<span class="badge {{class .}}">{{if .Running}}<span class="dot"></span>{{end}}{{label .}}</span>{{end}}

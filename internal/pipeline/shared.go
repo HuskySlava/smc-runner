@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,9 +46,21 @@ type LimitHit struct {
 
 // Window is one usage window for display.
 type Window struct {
-	Name        string
+	Name        string // Claude Code's key; see WindowName
 	Utilization float64
 	ResetsAt    time.Time
+}
+
+// WindowName is how a usage window is called on the pages and in the progress
+// lines. key is Claude Code's name for it.
+func WindowName(key string) string {
+	switch key {
+	case "five_hour":
+		return "5-hour limit"
+	case "seven_day":
+		return "Weekly"
+	}
+	return strings.ReplaceAll(key, "_", " ")
 }
 
 // changed calls OnChange. Defer it before taking the lock, so that it runs
