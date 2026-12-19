@@ -191,7 +191,9 @@ func ConflictedFiles(dir string) ([]string, error) {
 	return strings.Split(out, "\n"), nil
 }
 
-// HasConflictMarkers reports files that still contain conflict markers.
+// HasConflictMarkers reports files that still contain conflict markers. Only
+// the start and end markers count: a line of "=======" alone is also a heading
+// underline in Markdown and reStructuredText.
 func HasConflictMarkers(dir string, files []string) []string {
 	var bad []string
 	for _, f := range files {
@@ -200,7 +202,7 @@ func HasConflictMarkers(dir string, files []string) []string {
 			continue
 		}
 		for _, line := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(line, "<<<<<<< ") || strings.HasPrefix(line, ">>>>>>> ") || line == "=======" {
+			if strings.HasPrefix(line, "<<<<<<< ") || strings.HasPrefix(line, ">>>>>>> ") {
 				bad = append(bad, f)
 				break
 			}

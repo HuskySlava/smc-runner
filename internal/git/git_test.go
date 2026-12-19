@@ -3,6 +3,7 @@ package git
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -103,6 +104,23 @@ func TestHooksDontGetSecrets(t *testing.T) {
 	}
 	if strings.Contains(string(b), "tok-should-not-leak") {
 		t.Fatalf("token reached the hook:\n%s", b)
+	}
+}
+
+func TestConflictMarkers(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"clean.md": "Title\n=======\n\ntext\n",
+		"start.go": "a\n<<<<<<< HEAD\nb\n",
+		"end.go":   "a\n=======\nb\n>>>>>>> origin/main\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad := HasConflictMarkers(dir, []string{"clean.md", "start.go", "end.go", "gone.go"})
+	if !slices.Equal(bad, []string{"start.go", "end.go"}) {
+		t.Fatalf("got %v", bad)
 	}
 }
 
