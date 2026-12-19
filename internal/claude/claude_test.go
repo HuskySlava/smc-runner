@@ -31,7 +31,7 @@ func TestArgs(t *testing.T) {
 		Resume:           "s-1",
 	}
 	got := strings.Join(s.Args(), " ")
-	want := `-p --output-format stream-json --verbose --permission-mode dontAsk --permission-prompts none --model haiku --tools Read,Grep --append-system-prompt-file p.md --max-turns 5 --max-budget-usd 0.5 --json-schema {"type":"object"} --resume s-1 --strict-mcp-config -- do it`
+	want := `-p --output-format stream-json --verbose --permission-mode dontAsk --permission-prompts none --settings {"showThinkingSummaries":true} --model haiku --tools Read,Grep --append-system-prompt-file p.md --max-turns 5 --max-budget-usd 0.5 --json-schema {"type":"object"} --resume s-1 --strict-mcp-config -- do it`
 	if got != want {
 		t.Fatalf("args\n got: %s\nwant: %s", got, want)
 	}
@@ -42,6 +42,9 @@ func TestArgs(t *testing.T) {
 	}
 	if slices.Contains(none, "--strict-mcp-config") {
 		t.Fatalf("KeepMCP should drop --strict-mcp-config")
+	}
+	if i := slices.Index(none, "--settings"); i < 0 || none[i+1] != `{"showThinkingSummaries":true}` {
+		t.Fatalf("every step should ask for thinking summaries: %v", none)
 	}
 }
 

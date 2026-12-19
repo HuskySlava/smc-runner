@@ -439,7 +439,7 @@ func (s *Server) planFile(w http.ResponseWriter, r *http.Request) {
 // ---- logs ----
 
 type logEntry struct {
-	Kind  string // text, tool, result, error, info
+	Kind  string // text, thinking, tool, result, error, info
 	Title string
 	Body  string
 	Input json.RawMessage // a tool call's arguments
@@ -529,12 +529,13 @@ func parseLine(line []byte) []logEntry {
 		}
 	case "assistant", "user":
 		var items []struct {
-			Type    string          `json:"type"`
-			Text    string          `json:"text"`
-			Name    string          `json:"name"`
-			Input   json.RawMessage `json:"input"`
-			Content json.RawMessage `json:"content"`
-			IsError bool            `json:"is_error"`
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
+			Content  json.RawMessage `json:"content"`
+			IsError  bool            `json:"is_error"`
 		}
 		if json.Unmarshal(e.Message.Content, &items) != nil {
 			return nil
@@ -544,6 +545,11 @@ func parseLine(line []byte) []logEntry {
 			case "text":
 				if strings.TrimSpace(it.Text) != "" {
 					out = append(out, logEntry{Kind: "text", Title: "Claude", Body: it.Text})
+				}
+			case "thinking":
+				// Empty when Claude Code sends no summary.
+				if strings.TrimSpace(it.Thinking) != "" {
+					out = append(out, logEntry{Kind: "thinking", Title: "thinking", Body: it.Thinking})
 				}
 			case "tool_use":
 				out = append(out, logEntry{Kind: "tool", Title: it.Name, Body: toolInput(it.Input), Input: it.Input})
