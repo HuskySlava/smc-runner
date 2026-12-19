@@ -37,6 +37,8 @@ type Task struct {
 	Reason    string `json:"reason,omitempty"`     // why it needs me
 	StuckFrom string `json:"stuck_from,omitempty"` // state to go back to on retry
 
+	NeedsMeAt time.Time `json:"needs_me_at,omitzero"` // last reached a gate or got stuck
+
 	Branch   string `json:"branch,omitempty"`
 	Worktree string `json:"worktree,omitempty"`
 
