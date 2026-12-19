@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"time"
+
+	"smc-runner/internal/secret"
 )
 
 const checkTimeout = 20 * time.Minute
@@ -19,6 +21,8 @@ func (e *Engine) runCheck(id, dir, command string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = dir
+	// Checks run repo code: keep smc's tokens from it.
+	cmd.Env = secret.Strip(cmd.Environ())
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()

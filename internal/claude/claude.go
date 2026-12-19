@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"smc-runner/internal/secret"
 )
 
 // Runner knows how to start the claude binary.
@@ -152,10 +154,11 @@ func (r Runner) Run(ctx context.Context, s Step) (*Result, error) {
 
 // env is the parent environment minus ANTHROPIC_API_KEY (in -p mode a
 // present key is always used, which would bill the API instead of the
-// subscription), plus Runner.Env.
+// subscription) and smc's own secrets, plus Runner.Env. Runner.Env can't
+// bring a secret back, by name or by $expansion.
 func (r Runner) env() []string {
 	var env []string
-	for _, kv := range os.Environ() {
+	for _, kv := range secret.Strip(os.Environ()) {
 		k, _, _ := strings.Cut(kv, "=")
 		if k == "ANTHROPIC_API_KEY" {
 			continue
@@ -165,8 +168,17 @@ func (r Runner) env() []string {
 		}
 		env = append(env, kv)
 	}
+	lookup := func(name string) string {
+		if secret.Is(name) {
+			return ""
+		}
+		return os.Getenv(name)
+	}
 	for k, v := range r.Env {
-		env = append(env, k+"="+os.ExpandEnv(v))
+		if secret.Is(k) {
+			continue
+		}
+		env = append(env, k+"="+os.Expand(v, lookup))
 	}
 	return env
 }
