@@ -67,6 +67,7 @@ repos:                                  # keys = subfolder names; every task's r
   frontend:
     host: github                        # optional: github | bitbucket; set it only when origin is an SSH alias
     base_branch: dev                    # optional: this repo's PRs target and merge into another branch
+    skip_claude_md: true                # optional: the AI doesn't load this repo's own CLAUDE.md and AGENTS.md files
     checks:
       - npm test
       - npm run lint

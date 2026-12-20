@@ -381,7 +381,7 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) (waiting
 			git.MergeBase(s.Worktree, e.base(t))
 		}
 	}
-	st := e.stepCfg(config.StepPlan, sp, s.Worktree)
+	st := e.stepCfg(config.StepPlan, sp, t, s.Worktree)
 	st.Tools = readOnlyTools
 	why := "First plan."
 	if fix {
@@ -477,7 +477,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 	if err != nil {
 		return err
 	}
-	st := e.stepCfg(config.StepPlanReview, sp, s.Worktree)
+	st := e.stepCfg(config.StepPlanReview, sp, t, s.Worktree)
 	st.Tools = readOnlyTools
 	st.JSONSchema = verdictSchema
 	st.Prompt = taskText(t, s) + e.blockerContext(t) + humanNotes(s.HumanPlanNotes) + "\n\nPlan:\n\n" + string(plan)
@@ -530,7 +530,7 @@ func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 	if err != nil {
 		return err
 	}
-	st := e.stepCfg(config.StepCode, sp, s.Worktree)
+	st := e.stepCfg(config.StepCode, sp, t, s.Worktree)
 	st.Tools = []string{"Read", "Edit", "Write", "Grep", "Glob", "Bash"}
 	st.PermissionMode = "acceptEdits" // edits only inside the worktree; anything else is denied
 	st.AllowedTools = append(bashRules(e.Proj.Repos[t.Repo].Checks), st.AllowedTools...)
@@ -633,7 +633,7 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 		return err
 	}
 	plan, _ := os.ReadFile(e.planPath(t.ID))
-	st := e.stepCfg(config.StepCodeReview, sp, s.Worktree)
+	st := e.stepCfg(config.StepCodeReview, sp, t, s.Worktree)
 	st.Tools = []string{"Read", "Grep", "Glob", "Bash"}
 	st.AllowedTools = append([]string{"Bash(git diff *)", "Bash(git log *)", "Bash(git show *)"}, st.AllowedTools...)
 	st.JSONSchema = verdictSchema
@@ -806,7 +806,7 @@ func (e *Engine) commitSummary(ctx context.Context, t *task.Task, s *state.Task)
 		return "", err
 	}
 	stat, _ := git.DiffStat(s.Worktree, e.base(t))
-	st := e.stepCfg(config.StepCommitMessage, sp, s.Worktree)
+	st := e.stepCfg(config.StepCommitMessage, sp, t, s.Worktree)
 	st.Tools = []string{}
 	st.JSONSchema = summarySchema
 	st.Prompt = taskText(t, s) + "\n\nChanged files:\n" + stat
@@ -872,7 +872,7 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 		git.AbortMerge(s.Worktree)
 		return err
 	}
-	st := e.stepCfg(config.StepCode, sp, s.Worktree)
+	st := e.stepCfg(config.StepCode, sp, t, s.Worktree)
 	st.Tools = []string{"Read", "Edit", "Write", "Grep", "Glob", "Bash"}
 	st.PermissionMode = "acceptEdits"
 	st.AllowedTools = append(st.AllowedTools, "Bash(git status)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)")
@@ -935,15 +935,21 @@ func (e *Engine) stepPrompt(step, def string) (string, error) {
 	return prompts.Load(filepath.Join(config.SMCDir(e.Proj.Dir), "prompts"), name)
 }
 
-func (e *Engine) stepCfg(step, sysPrompt, dir string) claude.Step {
+func (e *Engine) stepCfg(step, sysPrompt string, t *task.Task, dir string) claude.Step {
 	c := e.Proj.Steps[step]
+	var skip []string
+	if e.Proj.Repos[t.Repo].SkipClaudeMD {
+		// Only what is inside the worktree: the files above it still load.
+		skip = []string{filepath.Join(dir, "**")}
+	}
 	return claude.Step{
-		Dir:          dir,
-		Model:        c.Model,
-		SystemPrompt: sysPrompt,
-		MaxTurns:     c.MaxTurns,
-		MaxBudgetUSD: c.MaxBudgetUSD,
-		AllowedTools: append([]string(nil), c.AllowedTools...),
+		SkipInstructions: skip,
+		Dir:              dir,
+		Model:            c.Model,
+		SystemPrompt:     sysPrompt,
+		MaxTurns:         c.MaxTurns,
+		MaxBudgetUSD:     c.MaxBudgetUSD,
+		AllowedTools:     append([]string(nil), c.AllowedTools...),
 	}
 }
 

@@ -62,6 +62,9 @@ type Repo struct {
 	Host   string   `yaml:"host"`   // "github" or "bitbucket"; default: told from origin
 	// Branch this repo's PRs target and merge into; default: the project's base_branch.
 	BaseBranch string `yaml:"base_branch"`
+	// The steps don't load the repo's own CLAUDE.md and AGENTS.md files: for a
+	// repo whose instructions are written for another workflow.
+	SkipClaudeMD bool `yaml:"skip_claude_md"`
 }
 
 // Project is <project>/.smc/project.yaml.

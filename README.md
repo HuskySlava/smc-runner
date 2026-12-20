@@ -145,6 +145,16 @@ repos:
     base_branch: dev   # this repo's PRs target and merge into dev
 ```
 
+If a repo's own `CLAUDE.md` or `AGENTS.md` files are written for another workflow, keep the AI from loading them:
+
+```yaml
+repos:
+  backend:
+    skip_claude_md: true   # no step loads the instruction files inside this repo
+```
+
+Files above the repo, such as a `CLAUDE.md` in the project folder or your own in `~/.claude`, still load. The AI can still open the skipped files like any other file if it goes looking; it just isn't given them as instructions.
+
 `project.yaml` is read at start: restart `smc` after changing it, then retry the stuck task.
 
 ## Run

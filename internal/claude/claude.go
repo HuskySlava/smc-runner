@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,8 @@ type Step struct {
 	JSONSchema       string // structured output schema; result lands in Result.Structured
 	Resume           string // session id to resume
 	KeepMCP          bool   // keep the user's MCP servers; default is none (--strict-mcp-config)
+	// Glob patterns of CLAUDE.md files (and their like) that must not be loaded.
+	SkipInstructions []string
 	LogPath          string // full stream-json log; empty = no log
 }
 
@@ -65,7 +68,7 @@ func (s Step) Args() []string {
 	a = append(a, "--permission-mode", mode, "--permission-prompts", "none")
 	// Without this, recent models log empty thinking. It is documented only for
 	// interactive sessions, so the logs must also work without summaries.
-	a = append(a, "--settings", `{"showThinkingSummaries":true}`)
+	a = append(a, "--settings", s.settings())
 	if s.Model != "" {
 		a = append(a, "--model", s.Model)
 	}
@@ -103,6 +106,15 @@ func (s Step) Args() []string {
 		return append(a, "--", pipedNote)
 	}
 	return append(a, "--", s.Prompt)
+}
+
+// settings is the JSON for --settings.
+func (s Step) settings() string {
+	b, _ := json.Marshal(struct {
+		Thinking bool     `json:"showThinkingSummaries"`
+		Excludes []string `json:"claudeMdExcludes,omitempty"`
+	}{true, s.SkipInstructions})
+	return string(b)
 }
 
 // Run executes the step and returns its parsed result. err is non-nil when

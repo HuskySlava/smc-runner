@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -252,6 +253,29 @@ func TestRepoBaseBranch(t *testing.T) {
 	v.advance(t, state.CodeApproval) // the check passes only on a branch made from dev
 	if v.host.base != "dev" {
 		t.Fatalf("PR base = %q, want dev", v.host.base)
+	}
+}
+
+// skip_claude_md keeps every step from loading the instruction files inside
+// the task's worktree, and nothing else.
+func TestSkipClaudeMD(t *testing.T) {
+	v := newEnv(t, nil)
+	v.advance(t, state.PlanApproval)
+	for _, c := range v.fc.calls {
+		if c.SkipInstructions != nil {
+			t.Fatalf("nothing is skipped by default: %v", c.SkipInstructions)
+		}
+	}
+	r := v.e.Proj.Repos["app"]
+	r.SkipClaudeMD = true
+	v.e.Proj.Repos["app"] = r
+	n := len(v.fc.calls)
+	v.decide(state.PlanApproval, true, "")
+	s := v.advance(t, state.CodeApproval)
+	for _, c := range v.fc.calls[n:] {
+		if !slices.Equal(c.SkipInstructions, []string{filepath.Join(s.Worktree, "**")}) {
+			t.Fatalf("%s skips %v", filepath.Base(c.LogPath), c.SkipInstructions)
+		}
 	}
 }
 

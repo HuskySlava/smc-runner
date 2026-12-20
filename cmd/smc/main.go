@@ -884,6 +884,7 @@ repos:
       - go vet ./...
     # host: github   # only if origin is an SSH alias, e.g. git@work-github:me/repo.git
     # base_branch: dev   # only if this repo's PRs go to another branch than the one above
+    # skip_claude_md: true   # the AI doesn't load this repo's own CLAUDE.md and AGENTS.md files
 
 approvals:
   plan: manual   # or auto
