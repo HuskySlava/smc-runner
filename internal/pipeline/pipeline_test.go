@@ -904,6 +904,43 @@ func TestDependencies(t *testing.T) {
 	v.advance(t, state.Done)
 }
 
+// The planner is told what a human blocker did: it may not be in the repo.
+func TestHumanBlockerReachesThePlan(t *testing.T) {
+	v := newEnv(t, nil)
+	human := &task.Task{ID: "H-1", Title: "Apply", Human: true, Body: "Apply the migration to the database."}
+	v.t.DependsOn = []string{"H-1"}
+	tasks := map[string]*task.Task{"H-1": human, "SA-1": v.t}
+	v.e.Lookup = func(id string) *task.Task { return tasks[id] }
+
+	hv := &env{e: v.e, t: human, fc: v.fc, host: v.host}
+	hv.advance(t, state.Human)
+	hv.advance(t, state.Human) // still waiting for me
+	v.advance(t, state.New)
+	if len(v.fc.calls) != 0 {
+		t.Fatalf("nothing should run before the human task is done")
+	}
+	hv.decide(state.Human, true, "")
+	hv.advance(t, state.Done)
+	v.advance(t, state.PlanApproval)
+	if !strings.Contains(v.fc.calls[0].Prompt, "Apply the migration to the database.") {
+		t.Fatalf("plan prompt should say what the human did:\n%s", v.fc.calls[0].Prompt)
+	}
+}
+
+// An AI task that was already planned can't quietly become a human task: the
+// AI would go on and do the human's instructions.
+func TestHumanAfterAIStarted(t *testing.T) {
+	v := newEnv(t, nil)
+	v.advance(t, state.PlanApproval)
+	n := len(v.fc.calls)
+	v.t.Human = true
+	v.decide(state.PlanApproval, true, "")
+	s := v.advance(t, state.NeedsMe)
+	if len(v.fc.calls) != n || !strings.Contains(s.Reason, "human: true") {
+		t.Fatalf("calls %d → %d, reason %q", n, len(v.fc.calls), s.Reason)
+	}
+}
+
 func TestUnknownDependency(t *testing.T) {
 	v := newEnv(t, nil)
 	v.t.DependsOn = []string{"NOPE"}

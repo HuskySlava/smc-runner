@@ -115,7 +115,7 @@ func (n *Notices) observe(snap Snapshot, now time.Time) {
 // being taken.
 func isNew(v TaskView, old seenTask, known bool, start time.Time) bool {
 	switch v.State.State {
-	case state.PlanApproval, state.CodeApproval, state.NeedsMe:
+	case state.PlanApproval, state.CodeApproval, state.Human, state.NeedsMe:
 		if at := v.State.NeedsMeAt; known && !at.Equal(old.at) || !known && at.After(start) {
 			return true
 		}
@@ -249,6 +249,8 @@ func reason(v TaskView) string {
 		return "approve the plan"
 	case state.CodeApproval:
 		return "approve the PR"
+	case state.Human:
+		return "human task: do it, then mark it done"
 	case state.NeedsMe:
 		return "stuck: " + v.State.Reason
 	}

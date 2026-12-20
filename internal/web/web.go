@@ -405,6 +405,11 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 		if err = sameGate(p, id, r.FormValue("gate"), r.FormValue("version")); err == nil {
 			err = p.Decide(id, approve, msg, r.FormValue("plan"))
 		}
+	case "done":
+		flash = "marked done"
+		if err = sameGate(p, id, r.FormValue("gate"), ""); err == nil {
+			err = p.MarkDone(id)
+		}
 	case "retry":
 		err, flash = p.Retry(id, msg), "retrying"
 	case "cancel":

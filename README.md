@@ -122,6 +122,28 @@ Add rate limiting to the login endpoint…
 
 `smc init` also writes `.smc/GUIDE.md`: point an AI at it ("read .smc/GUIDE.md and set this project up with me") and it walks you through the config and the gantt. Run `smc check <project>` to validate. It also checks that each repo's code host is supported and that you are logged in to it (on Bitbucket, also that the repo can be read).
 
+### Human tasks
+
+Some work is not for the AI: applying a migration, a decision, a task a colleague does. Put it in the gantt as a human task, so the tasks after it wait for it:
+
+```markdown
+---
+id: BE-12-apply
+title: Apply migration
+human: true
+depends_on: [BE-12]
+jira: BE-12          # optional: only a link, smc never reads or moves it
+---
+1. Run the migration of BE-12 on the database.
+2. Refresh the schema file in the backend repo and push it.
+```
+
+- The body is the instructions for the human, and is required. `repo` is optional and only shown.
+- Its turn comes when all its blockers are **merged** (or done, for human blockers). Then it shows as "needs you", with a desktop notification.
+- Nobody but you can tell that it is done: press **Mark done** on its page, or run `smc done <project> <task>`. Approvals set to `auto` don't skip it.
+- The tasks after it don't start before that, not even their plans. Their planner is told what the instructions were.
+- smc runs nothing for it: no AI, no worktree, no PR.
+
 Edit, add or remove task files any time. A plan that isn't coded yet is redone when its task, its Jira issue or a blocker's plan changes.
 
 ### Code hosts
@@ -164,6 +186,7 @@ smc serve                    # every project + web page at http://127.0.0.1:7777
 smc run <project>            # one project, in the terminal
 smc pause | resume <project> # stop starting new work; go on (also while smc serve runs)
 smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal approvals
+smc done <project> <task>    # mark a human task as done
 ```
 
 **A new project starts paused.** Its page shows the gantt and any problems, such as an unknown dependency, and nothing runs until you press **Start** (or use `smc resume`). You can add, edit and remove task files meanwhile. `smc run` starts a new project right away, the whole project even if you name one task. A project that already has a history isn't paused by an upgrade.

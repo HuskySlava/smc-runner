@@ -53,6 +53,7 @@ const usage = `smc - run coding tasks through Claude Code
   smc add     <project-dir>             add a project to the global config; a new one starts paused
   smc approve <project-dir> <task-id>   approve the plan or the PR it waits on
   smc decline [-m msg] <project-dir> <task-id>
+  smc done    <project-dir> <task-id>   mark a human task as done
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
   smc cancel  <project-dir> <task-id>
   smc jira    <KEY>                     show a Jira issue and where it can move (changes nothing)
@@ -112,6 +113,8 @@ func main() {
 		err = need(args, 2, func() error { return decide(args[0], args[1], true, "") })
 	case "decline":
 		err = need(args, 2, func() error { return decide(args[0], args[1], false, *msg) })
+	case "done":
+		err = need(args, 2, func() error { return done(args[0], args[1]) })
 	case "retry":
 		err = need(args, 2, func() error { return retry(args[0], args[1], *msg) })
 	case "cancel":
@@ -329,6 +332,17 @@ func run(cfgPath, dir, id string) error {
 				return nil
 			case <-time.After(pipeline.JiraRetry):
 			}
+		case state.Human:
+			if told != s.State {
+				told = s.State
+				fmt.Printf("\n%s is a human task. What to do:\n\n%s\n\nwhen it is done:\n  smc done %s %s\n\n", id, t.Body, dir, id)
+			}
+			select {
+			case <-ctx.Done():
+				fmt.Println("\nstopped; run again to continue")
+				return nil
+			case <-time.After(3 * time.Second):
+			}
 		case state.PlanApproval, state.CodeApproval:
 			// The same gate can come back after a decline: key it by round too.
 			if gate := fmt.Sprintf("%s/%d/%d", s.State, s.PlanVersion, s.ReadyAt.UnixNano()); told != gate {
@@ -493,7 +507,7 @@ func runProject(cfgPath, dir string) error {
 			if cur := strings.Join(lines, "\n"); cur != last {
 				last = cur
 				if cur != "" {
-					fmt.Printf("\n-- needs you --\n%s\n   (smc approve | decline | retry %s <task>)\n\n", cur, dir)
+					fmt.Printf("\n-- needs you --\n%s\n   (smc approve | decline | retry | done %s <task>)\n\n", cur, dir)
 				}
 			}
 			select {
@@ -529,6 +543,24 @@ func decide(dir, id string, ok bool, msg string) error {
 		verb = "declined"
 	}
 	fmt.Printf("%s %s %s (a running `smc run` picks it up)\n", verb, id, strings.TrimSuffix(s.State, "_approval"))
+	return nil
+}
+
+// done marks a human task as done.
+func done(dir, id string) error {
+	p, err := openProject(dir)
+	if err != nil {
+		return err
+	}
+	defer p.store.Close()
+	s, err := p.store.Get(id)
+	if err != nil {
+		return err
+	}
+	if err := scheduler.MarkDone(p.store, s); err != nil {
+		return err
+	}
+	fmt.Printf("%s marked done (a running smc picks it up)\n", id)
 	return nil
 }
 
@@ -604,7 +636,11 @@ func status(dir string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.ID, t.Repo, s.State, s.PRURL, s.Reason)
+		repo := t.Repo
+		if t.Human {
+			repo = strings.TrimSpace("human " + t.Repo)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.ID, repo, s.State, s.PRURL, s.Reason)
 	}
 	return w.Flush()
 }
@@ -694,6 +730,13 @@ func show(dir, id string) error {
 	s, err := p.store.Get(id)
 	if err != nil {
 		return err
+	}
+	if t.Human {
+		fmt.Printf("%s - %s (human task)\nstate: %s %s\n\n%s\n", t.ID, t.Title, s.State, s.Reason, t.Body)
+		if s.State == state.Human {
+			fmt.Printf("\nwhen it is done: smc done %s %s\n", dir, id)
+		}
+		return nil
 	}
 	fmt.Printf("%s - %s (repo %s)\nstate: %s %s\n", t.ID, t.Title, t.Repo, s.State, s.Reason)
 	if s.PRURL != "" {

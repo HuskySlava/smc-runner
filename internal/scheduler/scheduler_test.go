@@ -767,3 +767,67 @@ func TestActions(t *testing.T) {
 		t.Fatalf("retry: %+v", s)
 	}
 }
+
+// A human task waits for its blockers to be merged, then for me to mark it
+// done; only then the tasks after it start, even their plans.
+func TestHumanTask(t *testing.T) {
+	proj, fc, sh := newProject(t, "manual", map[string]string{"A": "", "B": "H"})
+	src := "---\nid: H\ntitle: Apply\nhuman: true\ndepends_on: [A]\n---\nApply the migration.\n"
+	if err := os.WriteFile(filepath.Join(config.SMCDir(proj), "tasks", "H.md"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(proj, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	settle(t, p)
+	if got := states(t, p); got["A"] != state.PlanApproval || got["H"] != state.New || got["B"] != state.New {
+		t.Fatalf("first pass: %v", got)
+	}
+	if err := p.MarkDone("H"); err == nil {
+		t.Fatal("H can't be marked done before its turn")
+	}
+	if len(Problems(p.Cfg, p.tasks)) != 0 {
+		t.Fatalf("a human task needs no repo: %v", Problems(p.Cfg, p.tasks))
+	}
+
+	// A's plan is approved: that is not enough for a human to start.
+	approve(p, "A", state.PlanApproval)
+	settle(t, p)
+	if got := states(t, p); got["A"] != state.CodeApproval || got["H"] != state.New {
+		t.Fatalf("after A's plan: %v", got)
+	}
+	approve(p, "A", state.CodeApproval)
+	settle(t, p)
+	if got := states(t, p); got["A"] != state.Done || got["H"] != state.Human || got["B"] != state.New || fc.count("B/plan") != 0 {
+		t.Fatalf("after A merged: %v, B plans %d", got, fc.count("B/plan"))
+	}
+	for _, v := range p.Snapshot().Tasks {
+		switch v.Task.ID {
+		case "H":
+			if !v.NeedsMe || v.Blocks != 1 {
+				t.Fatalf("H should need me and block B: %+v", v)
+			}
+		case "B":
+			if !slices.Equal(v.HeldBy, []string{"H"}) {
+				t.Fatalf("B held by %v, want H", v.HeldBy)
+			}
+		}
+	}
+	if err := p.Decide("H", true, "", ""); err == nil {
+		t.Fatal("a human task is marked done, not approved")
+	}
+	if err := p.MarkDone("A"); err == nil {
+		t.Fatal("only a human task can be marked done")
+	}
+
+	if err := p.MarkDone("H"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, p)
+	if got := states(t, p); got["H"] != state.Done || got["B"] != state.PlanApproval {
+		t.Fatalf("after H was marked done: %v", got)
+	}
+}

@@ -22,6 +22,7 @@ var labels = map[string]string{
 	state.CodeReview:   "AI reviews code",
 	state.CodeApproval: "PR needs you",
 	state.Merging:      "merging",
+	state.Human:        "human task · needs you",
 	state.Done:         "merged",
 	state.NeedsMe:      "stuck · needs you",
 	state.Cancelled:    "cancelled",
@@ -34,6 +35,8 @@ var funcs = template.FuncMap{
 			return "plan"
 		case isCodeGate(v):
 			return "code"
+		case isHumanGate(v):
+			return "human"
 		case isStuck(v):
 			return "stuck"
 		}
@@ -48,6 +51,9 @@ var funcs = template.FuncMap{
 		if l == "" {
 			l = v.State.State
 		}
+		if v.Task.Human && v.State.State == state.Done {
+			l = "done"
+		}
 		if v.Decision {
 			l += " · decided"
 			if !v.Paused {
@@ -58,6 +64,9 @@ var funcs = template.FuncMap{
 		}
 		if v.State.State == state.New && len(v.Blockers) > 0 || v.State.State == state.Planning && len(v.HeldBy) > 0 {
 			l = "waits for blocker plans"
+			if v.Task.Human {
+				l = "human task · waits for blockers"
+			}
 		}
 		if v.Paused {
 			if v.State.State == state.PlanApproved {
@@ -85,9 +94,10 @@ var funcs = template.FuncMap{
 		}
 		return "idle"
 	},
-	"isPlanGate": isPlanGate,
-	"isCodeGate": isCodeGate,
-	"isStuck":    isStuck,
+	"isPlanGate":  isPlanGate,
+	"isCodeGate":  isCodeGate,
+	"isHumanGate": isHumanGate,
+	"isStuck":     isStuck,
 	"canCancel": func(v scheduler.TaskView) bool {
 		return v.State.State != state.Done && v.State.State != state.Cancelled
 	},
@@ -202,4 +212,7 @@ func trunc(n int, s string) string {
 
 func isPlanGate(v scheduler.TaskView) bool { return v.State.State == state.PlanApproval && !v.Decision }
 func isCodeGate(v scheduler.TaskView) bool { return v.State.State == state.CodeApproval && !v.Decision }
-func isStuck(v scheduler.TaskView) bool    { return v.State.State == state.NeedsMe }
+func isHumanGate(v scheduler.TaskView) bool {
+	return v.State.State == state.Human && !v.Decision
+}
+func isStuck(v scheduler.TaskView) bool { return v.State.State == state.NeedsMe }

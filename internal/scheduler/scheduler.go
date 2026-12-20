@@ -481,13 +481,16 @@ func (p *Project) runnable(t *task.Task, s *state.Task, jc *state.JiraCheck) boo
 	switch s.State {
 	case state.Done, state.Cancelled, state.NeedsMe:
 		return false
-	case state.PlanApproval, state.CodeApproval:
+	case state.PlanApproval, state.CodeApproval, state.Human:
 		if p.autoGate(s.State) {
 			return true
 		}
 		ok, _ := p.Store.HasDecision(t.ID, s.State)
 		return ok
 	case state.New, state.Planning: // a re-plan waits for the blockers' plans too
+		if t.Human {
+			return p.blockersPass(t, func(b *state.Task) bool { return b.State == state.Done })
+		}
 		return p.blockersPass(t, (*state.Task).PlanIsApproved)
 	case state.PlanApproved:
 		return p.blockersPass(t, func(b *state.Task) bool { return b.State == state.Done })
@@ -497,6 +500,9 @@ func (p *Project) runnable(t *task.Task, s *state.Task, jc *state.JiraCheck) boo
 
 // autoGate reports whether the gate passes without me.
 func (p *Project) autoGate(gate string) bool {
+	if gate == state.Human {
+		return false // only a human knows that it is done
+	}
 	if gate == state.CodeApproval {
 		return p.Cfg.Approvals.Code == "auto"
 	}
@@ -583,7 +589,7 @@ func Problems(cfg *config.Project, tasks []*task.Task) map[string]string {
 	}
 	problems := map[string]string{}
 	for _, t := range tasks {
-		if _, ok := cfg.Repos[t.Repo]; !ok {
+		if _, ok := cfg.Repos[t.Repo]; !ok && !t.Human {
 			problems[t.ID] = fmt.Sprintf("repo %q is not in project.yaml", t.Repo)
 			continue
 		}
@@ -671,7 +677,7 @@ func (p *Project) Snapshot() Snapshot {
 			snap.Running++
 		}
 		switch s.State {
-		case state.PlanApproval, state.CodeApproval:
+		case state.PlanApproval, state.CodeApproval, state.Human:
 			v.Decision, _ = p.Store.HasDecision(t.ID, s.State)
 			v.NeedsMe = !v.Decision && !p.autoGate(s.State)
 		case state.NeedsMe:
@@ -698,6 +704,11 @@ func (p *Project) Snapshot() Snapshot {
 		}
 		if t.Jira != "" {
 			notes = append(notes, p.viewJira(&v)...)
+		} else if t.JiraLink != "" {
+			v.Jira = &JiraView{Key: t.JiraLink}
+			if p.jiraURL != "" {
+				v.Jira.URL = p.jiraURL + "/browse/" + t.JiraLink
+			}
 		}
 		v.Note = strings.Join(notes, "; ")
 		snap.Tasks = append(snap.Tasks, v)
@@ -725,7 +736,7 @@ func (p *Project) couldGoOn(v *TaskView) bool {
 	switch st := v.State.State; st {
 	case state.PlanReview, state.Coding, state.Checks, state.CodeReview, state.Merging:
 		return true
-	case state.PlanApproval, state.CodeApproval:
+	case state.PlanApproval, state.CodeApproval, state.Human:
 		return v.Decision || p.autoGate(st)
 	case state.Planning, state.PlanApproved:
 		return len(v.HeldBy) == 0

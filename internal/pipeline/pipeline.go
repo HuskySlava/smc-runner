@@ -192,7 +192,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 		}
 		if s.State != before {
 			switch s.State {
-			case state.PlanApproval, state.CodeApproval, state.NeedsMe:
+			case state.PlanApproval, state.CodeApproval, state.Human, state.NeedsMe:
 				s.NeedsMeAt = e.Now()
 			}
 		}
@@ -235,12 +235,31 @@ func (e *Engine) save(s *state.Task) (cancelled bool, err error) {
 // step does one state's work and moves s on. waiting is true at a gate
 // with no decision yet, while blockers hold it, or while Jira is unreachable.
 func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting bool, err error) {
+	done := func(b *state.Task) bool { return b.State == state.Done }
+	if t.Human && aiStarted(s.State) {
+		// Without this the AI would plan and code the human's instructions.
+		return false, stuck("the task file now says human: true, but the AI already started on it; cancel this task and add the human task under a new id")
+	}
 	switch s.State {
 	case state.New:
+		if t.Human {
+			// A human starts from finished work, not from plans.
+			if ok, err := e.blockers(t, done); err != nil || !ok {
+				return err == nil, err
+			}
+			s.State = state.Human
+			return false, nil
+		}
 		if ok, err := e.blockers(t, (*state.Task).PlanIsApproved); err != nil || !ok {
 			return err == nil, err
 		}
 		return false, e.setup(t, s)
+	case state.Human:
+		if !t.Human { // the file was changed back to an AI task
+			s.State = state.New
+			return false, nil
+		}
+		return e.humanDone(s)
 	case state.Planning:
 		return e.plan(ctx, t, s)
 	case state.PlanReview:
@@ -248,7 +267,6 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	case state.PlanApproval:
 		return e.planApproval(s)
 	case state.PlanApproved:
-		done := func(b *state.Task) bool { return b.State == state.Done }
 		if ok, err := e.blockers(t, done); err != nil || !ok {
 			return err == nil, err
 		}
@@ -448,8 +466,18 @@ func (e *Engine) blockerContext(t *task.Task) string {
 	var b strings.Builder
 	for _, id := range t.DependsOn {
 		bs, err := e.Store.Get(id)
-		if err != nil || bs.State == state.Done {
-			continue // merged: its code is already in the worktree
+		if err != nil {
+			continue
+		}
+		if bs.State == state.Done {
+			// Merged: its code is already in the worktree. What a human did may
+			// not be in the repo at all, so say what it was.
+			if e.Lookup != nil {
+				if bt := e.Lookup(id); bt != nil && bt.Human {
+					fmt.Fprintf(&b, "\n\n### Blocker %s (%s)\nA human did this task and marked it done. Its instructions were:\n\n%s", id, bt.Title, bt.Body)
+				}
+			}
+			continue
 		}
 		plan, err := os.ReadFile(e.planPath(id))
 		if err != nil {
@@ -524,6 +552,26 @@ func (e *Engine) planApproval(s *state.Task) (bool, error) {
 	s.PlanRounds = 0
 	s.State = state.Planning
 	return false, nil
+}
+
+// humanDone waits until I mark the human task done.
+func (e *Engine) humanDone(s *state.Task) (waiting bool, err error) {
+	d, err := e.Store.TakeDecision(s.ID, state.Human)
+	if err != nil || d == nil || !d.Approve {
+		return err == nil, err
+	}
+	s.State = state.Done
+	return false, nil
+}
+
+// aiStarted is true for the states only an AI task goes through.
+func aiStarted(st string) bool {
+	switch st {
+	case state.Planning, state.PlanReview, state.PlanApproval, state.PlanApproved,
+		state.Coding, state.Checks, state.CodeReview, state.CodeApproval, state.Merging:
+		return true
+	}
+	return false
 }
 
 func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {

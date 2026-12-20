@@ -147,6 +147,8 @@ func walk(ev []state.Event, blockers []Blocker, codeFix int) []Phase {
 			p.Kind, p.Note = KindYou, "PR"
 		case state.Merging:
 			p.Kind = KindMerge
+		case state.Human:
+			p.Kind, p.Note = KindYou, "human task"
 		case state.NeedsMe:
 			p.Kind = KindBad
 		}
