@@ -60,12 +60,14 @@ type Step struct {
 type Repo struct {
 	Checks []string `yaml:"checks"` // shell commands run in the worktree after coding
 	Host   string   `yaml:"host"`   // "github" or "bitbucket"; default: told from origin
+	// Branch this repo's PRs target and merge into; default: the project's base_branch.
+	BaseBranch string `yaml:"base_branch"`
 }
 
 // Project is <project>/.smc/project.yaml.
 type Project struct {
 	Dir          string          `yaml:"-"`
-	BaseBranch   string          `yaml:"base_branch"`   // default "main"
+	BaseBranch   string          `yaml:"base_branch"`   // default "main"; a repo can set its own, read it with Base
 	CommitFormat string          `yaml:"commit_format"` // default "{id} - {title} - {summary}"
 	Repos        map[string]Repo `yaml:"repos"`
 	Steps        map[string]Step `yaml:"steps"` // keys: see StepNames
@@ -85,6 +87,14 @@ type Project struct {
 		ReviewStatus string `yaml:"review_status"` // the PR is ready for me; default "In Review"
 		MergedStatus string `yaml:"merged_status"` // after the merge; default Off
 	} `yaml:"jira"`
+}
+
+// Base is the branch a repo's PRs target and merge into.
+func (p *Project) Base(repo string) string {
+	if b := strings.TrimSpace(p.Repos[repo].BaseBranch); b != "" {
+		return b
+	}
+	return p.BaseBranch
 }
 
 // Off as a Jira status means: don't move the issue.

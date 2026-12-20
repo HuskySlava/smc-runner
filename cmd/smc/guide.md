@@ -24,7 +24,7 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 
 ## Wizard steps
 
-1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. GitHub (github.com) and Bitbucket Cloud (bitbucket.org) work; company-hosted Bitbucket doesn't. For Bitbucket repos, also go through "Bitbucket setup" below. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
+1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. If the repos don't share one base branch, set `base_branch:` for the repos that differ. GitHub (github.com) and Bitbucket Cloud (bitbucket.org) work; company-hosted Bitbucket doesn't. For Bitbucket repos, also go through "Bitbucket setup" below. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
 2. **Checks per repo.** Propose the commands that must pass before a PR opens, based on what's there:
    - `go.mod` → `go test ./...`, `go vet ./...`
    - `package.json` → the `test`, `lint` and `typecheck` scripts that exist, e.g. `npm test`, `npm run lint`
@@ -66,6 +66,7 @@ repos:                                  # keys = subfolder names; every task's r
       - go vet ./...
   frontend:
     host: github                        # optional: github | bitbucket; set it only when origin is an SSH alias
+    base_branch: dev                    # optional: this repo's PRs target and merge into another branch
     checks:
       - npm test
       - npm run lint

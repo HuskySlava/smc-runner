@@ -72,11 +72,13 @@ type fakeHost struct {
 	human                    []codehost.Comment
 	byHand                   bool  // the PR was merged outside the tool
 	mergeableErr             error // Mergeable fails with it
+	base                     string
 }
 
 func (h *fakeHost) Check() error { return nil }
-func (h *fakeHost) CreateDraftPR(_, _, _, _, _ string) (int, string, bool, error) {
+func (h *fakeHost) CreateDraftPR(_, base, _, _, _ string) (int, string, bool, error) {
 	h.created++
+	h.base = base
 	return 1, "https://github.com/me/repo/pull/1", true, nil
 }
 func (h *fakeHost) Comment(_ string, _ int, body string) error {
@@ -223,6 +225,33 @@ func TestHappyPath(t *testing.T) {
 		if strings.HasSuffix(step, "-code.jsonl") && c.PermissionMode != "acceptEdits" {
 			t.Fatalf("code step mode = %q", c.PermissionMode)
 		}
+	}
+}
+
+// A repo with its own base_branch is branched from it and its PR targets it.
+func TestRepoBaseBranch(t *testing.T) {
+	v := newEnv(t, []string{"test -f dev.txt"})
+	repo := filepath.Join(v.e.Proj.Dir, "app")
+	for _, args := range [][]string{{"checkout", "-q", "-b", "dev"}, {"commit", "-q", "--allow-empty", "-m", "x"}} {
+		if _, err := git.Run(repo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(repo, "dev.txt"), []byte("dev\n"), 0o644)
+	for _, args := range [][]string{{"add", "."}, {"commit", "-q", "-m", "dev"}, {"push", "-q", "origin", "dev"}, {"checkout", "-q", "main"}} {
+		if _, err := git.Run(repo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := v.e.Proj.Repos["app"]
+	r.BaseBranch = "dev"
+	v.e.Proj.Repos["app"] = r
+
+	v.advance(t, state.PlanApproval)
+	v.decide(state.PlanApproval, true, "")
+	v.advance(t, state.CodeApproval) // the check passes only on a branch made from dev
+	if v.host.base != "dev" {
+		t.Fatalf("PR base = %q, want dev", v.host.base)
 	}
 }
 

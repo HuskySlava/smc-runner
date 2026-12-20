@@ -662,8 +662,8 @@ func check(dir string, hosts codehost.Hosts) error {
 				}
 			}
 		}
-		if _, err := git.Run(rd, "rev-parse", "--verify", "-q", "origin/"+cfg.BaseBranch); err != nil {
-			bad = append(bad, fmt.Sprintf("repo %s: no origin/%s (fetch it, or set base_branch)", name, cfg.BaseBranch))
+		if _, err := git.Run(rd, "rev-parse", "--verify", "-q", "origin/"+cfg.Base(name)); err != nil {
+			bad = append(bad, fmt.Sprintf("repo %s: no origin/%s (fetch it, or set base_branch)", name, cfg.Base(name)))
 		}
 	}
 	bad = append(bad, hostBad...)
@@ -883,6 +883,7 @@ repos:
       - go test ./...
       - go vet ./...
     # host: github   # only if origin is an SSH alias, e.g. git@work-github:me/repo.git
+    # base_branch: dev   # only if this repo's PRs go to another branch than the one above
 
 approvals:
   plan: manual   # or auto

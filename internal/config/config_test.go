@@ -209,3 +209,16 @@ func TestAddProject(t *testing.T) {
 		t.Fatalf("comments lost:\n%s", b)
 	}
 }
+
+func TestRepoBaseBranch(t *testing.T) {
+	p, err := LoadProject(writeProject(t, "base_branch: master\nrepos:\n  backend:\n    base_branch: dev\n  frontend: {}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.Base("backend"); got != "dev" {
+		t.Fatalf("backend base = %q, want dev", got)
+	}
+	if got := p.Base("frontend"); got != "master" {
+		t.Fatalf("frontend base = %q, want the project's", got)
+	}
+}

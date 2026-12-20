@@ -136,6 +136,15 @@ repos:
     host: github   # or bitbucket
 ```
 
+A repo whose PRs go to another branch than the project's `base_branch` names it the same way:
+
+```yaml
+base_branch: main
+repos:
+  frontend:
+    base_branch: dev   # this repo's PRs target and merge into dev
+```
+
 `project.yaml` is read at start: restart `smc` after changing it, then retry the stuck task.
 
 ## Run
