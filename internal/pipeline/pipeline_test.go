@@ -1346,3 +1346,38 @@ func TestHumanPlanFeedbackOverridesFormat(t *testing.T) {
 		t.Fatalf("the reviewer must see the human's instructions:\n%s", review.Prompt)
 	}
 }
+
+func TestCommitSummaryMustBeShort(t *testing.T) {
+	report := "SA-1 not implemented in this session. Blocked: the Bash tool is disabled here, so I could not read the worktree or run the checks."
+	for name, bad := range map[string]string{"report": report, "two lines": "Added the flag\nand more"} {
+		t.Run(name, func(t *testing.T) {
+			v := newEnv(t, nil)
+			v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+			v.fc.byStep["commit_message"] = func(claude.Step, int) *claude.Result {
+				return structured(map[string]string{"summary": bad})
+			}
+			s := v.advance(t, state.NeedsMe)
+			if v.host.merged != 0 || v.fc.count["commit_message"] != 2 || !strings.Contains(s.Reason, "summary") {
+				t.Fatalf("merged %d, asked %d, note %q", v.host.merged, v.fc.count["commit_message"], s.Reason)
+			}
+		})
+	}
+	t.Run("second answer is used", func(t *testing.T) {
+		v := newEnv(t, nil)
+		v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+		v.fc.byStep["commit_message"] = func(st claude.Step, n int) *claude.Result {
+			if n == 1 {
+				return structured(map[string]string{"summary": report})
+			}
+			// The second ask says what was wrong, or the same answer comes back.
+			if !strings.Contains(st.Prompt, "not usable") {
+				t.Errorf("second ask should say the first answer was not usable:\n%s", st.Prompt)
+			}
+			return structured(map[string]string{"summary": "Added the flag"})
+		}
+		v.advance(t, state.Done)
+		if v.host.merged != 1 || v.host.subject != "SA-1 - CLI - Added the flag" {
+			t.Fatalf("merged %d as %q", v.host.merged, v.host.subject)
+		}
+	})
+}

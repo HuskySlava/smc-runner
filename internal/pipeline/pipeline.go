@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"smc-runner/internal/claude"
 	"smc-runner/internal/codehost"
@@ -809,18 +810,38 @@ func (e *Engine) commitSummary(ctx context.Context, t *task.Task, s *state.Task)
 	st := e.stepCfg(config.StepCommitMessage, sp, t, s.Worktree)
 	st.Tools = []string{}
 	st.JSONSchema = summarySchema
-	st.Prompt = taskText(t, s) + "\n\nChanged files:\n" + stat
-	res, err := e.run(ctx, t.ID, config.StepCommitMessage, st)
-	if err != nil {
-		return "", err
+	// Said first: a small model given only the task tends to try to do it.
+	st.Prompt = "The change below is already written, reviewed and approved. Don't do the task and don't report on it: only name the change.\n\n" +
+		taskText(t, s) + "\n\nChanged files:\n" + stat
+	// One more try: the summary lands in the history of the base branch for good.
+	for range 2 {
+		res, err := e.run(ctx, t.ID, config.StepCommitMessage, st)
+		if err != nil {
+			return "", err
+		}
+		var sum struct {
+			Summary string `json:"summary"`
+		}
+		if err := res.Decode(&sum); err == nil {
+			if summary := strings.TrimSpace(sum.Summary); okSummary(summary) {
+				return summary, nil
+			}
+		}
+		if !strings.HasSuffix(st.Prompt, summaryAgain) {
+			st.Prompt += summaryAgain // say what was wrong, or the same answer comes back
+		}
 	}
-	var sum struct {
-		Summary string `json:"summary"`
-	}
-	if err := res.Decode(&sum); err != nil || strings.TrimSpace(sum.Summary) == "" {
-		return "", stuck("commit message step gave no summary: %v", err)
-	}
-	return sum.Summary, nil
+	return "", stuck("commit message step gave no short one-line summary; retry to ask again")
+}
+
+const summaryAgain = "\n\nYour last answer was not usable. Answer with one line of 2 to 6 words that names the change, and nothing else."
+
+// maxSummary is far above the 2 to 6 words asked for; a longer answer is a
+// report, not a summary.
+const maxSummary = 80
+
+func okSummary(s string) bool {
+	return s != "" && utf8.RuneCountInString(s) <= maxSummary && !strings.ContainsAny(s, "\r\n")
 }
 
 // cleanup removes the branch and worktree after the merge and marks done.
