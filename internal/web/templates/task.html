@@ -6,14 +6,16 @@
 </div>
 <section id="facts" data-live>
   <dl class="facts">
-    <dt>Repo</dt><dd>{{$v.Task.Repo}}</dd>
+    {{if $v.Task.Human}}<dt>Kind</dt><dd>human task{{with $v.Task.Repo}} · {{.}}{{end}}</dd>{{else}}<dt>Repo</dt><dd>{{$v.Task.Repo}}</dd>{{end}}
     {{with $v.Task.DependsOn}}<dt>After</dt><dd>{{join .}}{{with $v.Blockers}} <span class="muted">(waiting on {{join .}})</span>{{end}}</dd>{{end}}
     {{with $v.Jira}}<dt>Jira</dt><dd>{{if .URL}}<a href="{{.URL}}" target="_blank" rel="noopener">{{.Key}} ↗</a>{{else}}{{.Key}}{{end}}{{with .Status}} <span class="muted">· {{.}}</span>{{end}}</dd>{{end}}
     {{with $v.State.PRURL}}<dt>PR</dt><dd><a href="{{.}}" target="_blank" rel="noopener">{{.}} ↗</a></dd>{{end}}
     {{with $v.State.Branch}}<dt>Branch</dt><dd><code>{{.}}</code></dd>{{end}}
     {{with $v.State.Worktree}}<dt>Worktree</dt><dd><code>{{.}}</code></dd>{{end}}
+    {{if not $v.Task.Human}}
     <dt>Rounds</dt><dd>plan v{{$v.State.PlanVersion}} · plan review declines {{$v.State.PlanRounds}} · code fix rounds {{$v.State.CodeRounds}}</dd>
     <dt>Cost</dt><dd>{{money .Cost}} <span class="muted small">(list-price estimate, not your bill)</span></dd>
+    {{end}}
   </dl>
   {{with $v.Problem}}<p class="flash err">Can't schedule: {{.}}</p>{{end}}
   {{with $v.State.Reason}}<p class="flash err">Stuck: {{.}}</p>{{end}}
@@ -22,6 +24,14 @@
 
 {{/* Not data-live: live.js updates it and adds the times. */}}
 <section id="now" data-url="{{$base}}/live"{{if not .Live}} hidden{{end}}>{{with .Live}}{{template "live" .}}{{end}}</section>
+
+{{if $v.Task.Human}}
+<section id="todo" data-live>
+  <h2>What to do</h2>
+  <p class="muted small">A human does this task, not the AI. The tasks after it wait until it is marked done here.</p>
+  <pre class="doc">{{$v.Task.Body}}</pre>
+</section>
+{{end}}
 
 {{if isPlanGate $v}}
 <section class="gate">
@@ -62,6 +72,16 @@
       <button formaction="{{$base}}/approve" class="primary">Approve &amp; merge</button>
       <button formaction="{{$base}}/decline">Decline &amp; fix</button>
     </div>
+  </form>
+</section>
+{{else if isHumanGate $v}}
+<section class="gate">
+  <h2>Done?</h2>
+  <p>Mark it done only when the work above is really finished: the tasks that wait for it start right away.</p>
+  <form method="post" data-track>
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <input type="hidden" name="gate" value="human">
+    <div class="row"><button formaction="{{$base}}/done" class="primary">Mark done</button></div>
   </form>
 </section>
 {{else if isStuck $v}}

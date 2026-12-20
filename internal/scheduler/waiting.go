@@ -14,6 +14,9 @@ func heldBy(t *task.Task, states map[string]*state.Task) []string {
 	switch states[t.ID].State {
 	case state.New, state.Planning:
 		passes = (*state.Task).PlanIsApproved
+		if t.Human {
+			passes = func(b *state.Task) bool { return b.State == state.Done }
+		}
 	case state.PlanApproved:
 		passes = func(b *state.Task) bool { return b.State == state.Done }
 	default:

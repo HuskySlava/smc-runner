@@ -23,6 +23,7 @@ const (
 	CodeReview   = "code_review"   // AI reviews the PR
 	CodeApproval = "code_approval" // waits for me
 	Merging      = "merging"
+	Human        = "human" // a human task whose turn it is; waits for me to mark it done
 	Done         = "done"
 	NeedsMe      = "needs_me" // stuck; Reason says why
 	Cancelled    = "cancelled"
@@ -180,7 +181,7 @@ type Event struct {
 // Decision is my answer at a gate.
 type Decision struct {
 	TaskID  string
-	Gate    string // PlanApproval or CodeApproval
+	Gate    string // PlanApproval, CodeApproval or Human
 	Approve bool
 	Message string
 }
@@ -230,7 +231,8 @@ func (s *Store) changed(err error) error {
 // 2 added the Jira issue copy and milestones to tasks.
 // 3 added the pause, which an older smc would ignore.
 // 4 added Task.CatchUpChecks: an older smc would drop it and merge unchecked.
-const DataVersion = 4
+// 5 added the Human state, which an older smc doesn't know.
+const DataVersion = 5
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);

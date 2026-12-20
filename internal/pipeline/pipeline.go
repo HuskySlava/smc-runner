@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"smc-runner/internal/claude"
 	"smc-runner/internal/codehost"
@@ -191,7 +192,7 @@ func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error)
 		}
 		if s.State != before {
 			switch s.State {
-			case state.PlanApproval, state.CodeApproval, state.NeedsMe:
+			case state.PlanApproval, state.CodeApproval, state.Human, state.NeedsMe:
 				s.NeedsMeAt = e.Now()
 			}
 		}
@@ -234,12 +235,31 @@ func (e *Engine) save(s *state.Task) (cancelled bool, err error) {
 // step does one state's work and moves s on. waiting is true at a gate
 // with no decision yet, while blockers hold it, or while Jira is unreachable.
 func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting bool, err error) {
+	done := func(b *state.Task) bool { return b.State == state.Done }
+	if t.Human && aiStarted(s.State) {
+		// Without this the AI would plan and code the human's instructions.
+		return false, stuck("the task file now says human: true, but the AI already started on it; cancel this task and add the human task under a new id")
+	}
 	switch s.State {
 	case state.New:
+		if t.Human {
+			// A human starts from finished work, not from plans.
+			if ok, err := e.blockers(t, done); err != nil || !ok {
+				return err == nil, err
+			}
+			s.State = state.Human
+			return false, nil
+		}
 		if ok, err := e.blockers(t, (*state.Task).PlanIsApproved); err != nil || !ok {
 			return err == nil, err
 		}
 		return false, e.setup(t, s)
+	case state.Human:
+		if !t.Human { // the file was changed back to an AI task
+			s.State = state.New
+			return false, nil
+		}
+		return e.humanDone(s)
 	case state.Planning:
 		return e.plan(ctx, t, s)
 	case state.PlanReview:
@@ -247,11 +267,10 @@ func (e *Engine) step(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	case state.PlanApproval:
 		return e.planApproval(s)
 	case state.PlanApproved:
-		done := func(b *state.Task) bool { return b.State == state.Done }
 		if ok, err := e.blockers(t, done); err != nil || !ok {
 			return err == nil, err
 		}
-		return false, e.startCoding(s)
+		return false, e.startCoding(t, s)
 	case state.Coding:
 		return false, e.code(ctx, t, s)
 	case state.Checks:
@@ -287,22 +306,25 @@ func (e *Engine) blockers(t *task.Task, ok func(*state.Task) bool) (bool, error)
 	return true, nil
 }
 
-// startCoding brings the worktree up to date with main (the blockers are
+// startCoding brings the worktree up to date with the base branch (the blockers are
 // merged by now) and starts coding.
-func (e *Engine) startCoding(s *state.Task) error {
+func (e *Engine) startCoding(t *task.Task, s *state.Task) error {
 	if err := git.Fetch(s.Worktree); err != nil {
 		return stuck("fetch: %v", err)
 	}
-	if files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch); err != nil || len(files) > 0 {
+	if files, err := git.MergeBase(s.Worktree, e.base(t)); err != nil || len(files) > 0 {
 		if len(files) > 0 {
 			git.AbortMerge(s.Worktree)
 		}
-		return stuck("update worktree to %s: %v %v", e.Proj.BaseBranch, files, err)
+		return stuck("update worktree to %s: %v %v", e.base(t), files, err)
 	}
 	s.State = state.Coding
 	s.Reach(state.StageCoding)
 	return nil
 }
+
+// base is the branch the task's PR targets and merges into.
+func (e *Engine) base(t *task.Task) string { return e.Proj.Base(t.Repo) }
 
 func (e *Engine) repoDir(t *task.Task) string { return filepath.Join(e.Proj.Dir, t.Repo) }
 
@@ -342,7 +364,7 @@ func (e *Engine) setup(t *task.Task, s *state.Task) error {
 	if err := git.Fetch(repo); err != nil {
 		return stuck("fetch: %v", err)
 	}
-	if err := git.AddWorktree(repo, s.Worktree, s.Branch, e.Proj.BaseBranch); err != nil {
+	if err := git.AddWorktree(repo, s.Worktree, s.Branch, e.base(t)); err != nil {
 		return stuck("worktree: %v", err)
 	}
 	s.State = state.Planning
@@ -372,13 +394,13 @@ func (e *Engine) plan(ctx context.Context, t *task.Task, s *state.Task) (waiting
 	if err != nil {
 		return false, err
 	}
-	if ahead, err := git.AheadOf(s.Worktree, e.Proj.BaseBranch); err == nil && ahead == 0 {
+	if ahead, err := git.AheadOf(s.Worktree, e.base(t)); err == nil && ahead == 0 {
 		// Nothing of ours yet: plan against the latest main.
 		if git.Fetch(s.Worktree) == nil {
-			git.MergeBase(s.Worktree, e.Proj.BaseBranch)
+			git.MergeBase(s.Worktree, e.base(t))
 		}
 	}
-	st := e.stepCfg(config.StepPlan, sp, s.Worktree)
+	st := e.stepCfg(config.StepPlan, sp, t, s.Worktree)
 	st.Tools = readOnlyTools
 	why := "First plan."
 	if fix {
@@ -444,8 +466,18 @@ func (e *Engine) blockerContext(t *task.Task) string {
 	var b strings.Builder
 	for _, id := range t.DependsOn {
 		bs, err := e.Store.Get(id)
-		if err != nil || bs.State == state.Done {
-			continue // merged: its code is already in the worktree
+		if err != nil {
+			continue
+		}
+		if bs.State == state.Done {
+			// Merged: its code is already in the worktree. What a human did may
+			// not be in the repo at all, so say what it was.
+			if e.Lookup != nil {
+				if bt := e.Lookup(id); bt != nil && bt.Human {
+					fmt.Fprintf(&b, "\n\n### Blocker %s (%s)\nA human did this task and marked it done. Its instructions were:\n\n%s", id, bt.Title, bt.Body)
+				}
+			}
+			continue
 		}
 		plan, err := os.ReadFile(e.planPath(id))
 		if err != nil {
@@ -474,7 +506,7 @@ func (e *Engine) planReview(ctx context.Context, t *task.Task, s *state.Task) er
 	if err != nil {
 		return err
 	}
-	st := e.stepCfg(config.StepPlanReview, sp, s.Worktree)
+	st := e.stepCfg(config.StepPlanReview, sp, t, s.Worktree)
 	st.Tools = readOnlyTools
 	st.JSONSchema = verdictSchema
 	st.Prompt = taskText(t, s) + e.blockerContext(t) + humanNotes(s.HumanPlanNotes) + "\n\nPlan:\n\n" + string(plan)
@@ -522,12 +554,32 @@ func (e *Engine) planApproval(s *state.Task) (bool, error) {
 	return false, nil
 }
 
+// humanDone waits until I mark the human task done.
+func (e *Engine) humanDone(s *state.Task) (waiting bool, err error) {
+	d, err := e.Store.TakeDecision(s.ID, state.Human)
+	if err != nil || d == nil || !d.Approve {
+		return err == nil, err
+	}
+	s.State = state.Done
+	return false, nil
+}
+
+// aiStarted is true for the states only an AI task goes through.
+func aiStarted(st string) bool {
+	switch st {
+	case state.Planning, state.PlanReview, state.PlanApproval, state.PlanApproved,
+		state.Coding, state.Checks, state.CodeReview, state.CodeApproval, state.Merging:
+		return true
+	}
+	return false
+}
+
 func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 	sp, err := e.stepPrompt(config.StepCode, "code.md")
 	if err != nil {
 		return err
 	}
-	st := e.stepCfg(config.StepCode, sp, s.Worktree)
+	st := e.stepCfg(config.StepCode, sp, t, s.Worktree)
 	st.Tools = []string{"Read", "Edit", "Write", "Grep", "Glob", "Bash"}
 	st.PermissionMode = "acceptEdits" // edits only inside the worktree; anything else is denied
 	st.AllowedTools = append(bashRules(e.Proj.Repos[t.Repo].Checks), st.AllowedTools...)
@@ -555,7 +607,7 @@ func (e *Engine) code(ctx context.Context, t *task.Task, s *state.Task) error {
 	if err != nil {
 		return stuck("commit: %v", err)
 	}
-	ahead, err := git.AheadOf(s.Worktree, e.Proj.BaseBranch)
+	ahead, err := git.AheadOf(s.Worktree, e.base(t))
 	if err != nil {
 		return stuck("git: %v", err)
 	}
@@ -605,7 +657,7 @@ func (e *Engine) checks(ctx context.Context, t *task.Task, s *state.Task) error 
 			return err
 		}
 		plan, _ := os.ReadFile(e.planPath(t.ID))
-		n, url, draft, err := host.CreateDraftPR(s.Worktree, e.Proj.BaseBranch, s.Branch,
+		n, url, draft, err := host.CreateDraftPR(s.Worktree, e.base(t), s.Branch,
 			t.ID+" - "+t.Title, "Plan:\n\n"+string(plan))
 		if err != nil {
 			return stuck("create PR: %v", err)
@@ -630,11 +682,11 @@ func (e *Engine) codeReview(ctx context.Context, t *task.Task, s *state.Task) er
 		return err
 	}
 	plan, _ := os.ReadFile(e.planPath(t.ID))
-	st := e.stepCfg(config.StepCodeReview, sp, s.Worktree)
+	st := e.stepCfg(config.StepCodeReview, sp, t, s.Worktree)
 	st.Tools = []string{"Read", "Grep", "Glob", "Bash"}
 	st.AllowedTools = append([]string{"Bash(git diff *)", "Bash(git log *)", "Bash(git show *)"}, st.AllowedTools...)
 	st.JSONSchema = verdictSchema
-	st.Prompt = taskText(t, s) + "\n\nApproved plan:\n\n" + string(plan) + humanNotes(s.HumanCodeNotes) + "\n\nBase branch: " + e.Proj.BaseBranch
+	st.Prompt = taskText(t, s) + "\n\nApproved plan:\n\n" + string(plan) + humanNotes(s.HumanCodeNotes) + "\n\nBase branch: " + e.base(t)
 	v, err := e.verdict(ctx, t.ID, config.StepCodeReview, st)
 	if err != nil {
 		return err
@@ -734,7 +786,7 @@ func (e *Engine) merge(ctx context.Context, t *task.Task, s *state.Task) error {
 	if err := git.Fetch(s.Worktree); err != nil {
 		return stuck("fetch: %v", err)
 	}
-	upToDate, err := git.IsAncestor(s.Worktree, e.Proj.BaseBranch)
+	upToDate, err := git.IsAncestor(s.Worktree, e.base(t))
 	if err != nil {
 		return stuck("git: %v", err)
 	}
@@ -802,22 +854,42 @@ func (e *Engine) commitSummary(ctx context.Context, t *task.Task, s *state.Task)
 	if err != nil {
 		return "", err
 	}
-	stat, _ := git.DiffStat(s.Worktree, e.Proj.BaseBranch)
-	st := e.stepCfg(config.StepCommitMessage, sp, s.Worktree)
+	stat, _ := git.DiffStat(s.Worktree, e.base(t))
+	st := e.stepCfg(config.StepCommitMessage, sp, t, s.Worktree)
 	st.Tools = []string{}
 	st.JSONSchema = summarySchema
-	st.Prompt = taskText(t, s) + "\n\nChanged files:\n" + stat
-	res, err := e.run(ctx, t.ID, config.StepCommitMessage, st)
-	if err != nil {
-		return "", err
+	// Said first: a small model given only the task tends to try to do it.
+	st.Prompt = "The change below is already written, reviewed and approved. Don't do the task and don't report on it: only name the change.\n\n" +
+		taskText(t, s) + "\n\nChanged files:\n" + stat
+	// One more try: the summary lands in the history of the base branch for good.
+	for range 2 {
+		res, err := e.run(ctx, t.ID, config.StepCommitMessage, st)
+		if err != nil {
+			return "", err
+		}
+		var sum struct {
+			Summary string `json:"summary"`
+		}
+		if err := res.Decode(&sum); err == nil {
+			if summary := strings.TrimSpace(sum.Summary); okSummary(summary) {
+				return summary, nil
+			}
+		}
+		if !strings.HasSuffix(st.Prompt, summaryAgain) {
+			st.Prompt += summaryAgain // say what was wrong, or the same answer comes back
+		}
 	}
-	var sum struct {
-		Summary string `json:"summary"`
-	}
-	if err := res.Decode(&sum); err != nil || strings.TrimSpace(sum.Summary) == "" {
-		return "", stuck("commit message step gave no summary: %v", err)
-	}
-	return sum.Summary, nil
+	return "", stuck("commit message step gave no short one-line summary; retry to ask again")
+}
+
+const summaryAgain = "\n\nYour last answer was not usable. Answer with one line of 2 to 6 words that names the change, and nothing else."
+
+// maxSummary is far above the 2 to 6 words asked for; a longer answer is a
+// report, not a summary.
+const maxSummary = 80
+
+func okSummary(s string) bool {
+	return s != "" && utf8.RuneCountInString(s) <= maxSummary && !strings.ContainsAny(s, "\r\n")
 }
 
 // cleanup removes the branch and worktree after the merge and marks done.
@@ -846,13 +918,13 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 	if cancelled, err := e.save(s); err != nil || cancelled {
 		return err
 	}
-	files, err := git.MergeBase(s.Worktree, e.Proj.BaseBranch)
+	files, err := git.MergeBase(s.Worktree, e.base(t))
 	if err != nil {
 		s.CatchUpChecks = false
-		return stuck("merge %s into the branch: %v", e.Proj.BaseBranch, err)
+		return stuck("merge %s into the branch: %v", e.base(t), err)
 	}
 	if len(files) == 0 {
-		e.say("%s: %s moved on; merged it in cleanly", t.ID, e.Proj.BaseBranch)
+		e.say("%s: %s moved on; merged it in cleanly", t.ID, e.base(t))
 		s.Feedback = "" // a hint about a conflict that is gone
 		return nil      // still Merging; the next pass pushes, checks and merges
 	}
@@ -861,15 +933,15 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 	if s.ConflictTries >= e.Proj.Retries.Conflicts {
 		git.AbortMerge(s.Worktree)
 		return stuck("merge conflict with %s in %s; the AI already used all %d conflict tries (retries.conflicts) since you last approved or retried",
-			e.Proj.BaseBranch, strings.Join(files, ", "), e.Proj.Retries.Conflicts)
+			e.base(t), strings.Join(files, ", "), e.Proj.Retries.Conflicts)
 	}
-	e.say("%s: conflicts with %s in %s; asking the AI to resolve", t.ID, e.Proj.BaseBranch, strings.Join(files, ", "))
+	e.say("%s: conflicts with %s in %s; asking the AI to resolve", t.ID, e.base(t), strings.Join(files, ", "))
 	sp, err := e.stepPrompt(config.StepCode, "code.md")
 	if err != nil {
 		git.AbortMerge(s.Worktree)
 		return err
 	}
-	st := e.stepCfg(config.StepCode, sp, s.Worktree)
+	st := e.stepCfg(config.StepCode, sp, t, s.Worktree)
 	st.Tools = []string{"Read", "Edit", "Write", "Grep", "Glob", "Bash"}
 	st.PermissionMode = "acceptEdits"
 	st.AllowedTools = append(st.AllowedTools, "Bash(git status)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)")
@@ -879,7 +951,7 @@ func (e *Engine) catchUp(ctx context.Context, t *task.Task, s *state.Task) error
 	}
 	st.Prompt += fmt.Sprintf("Another task was merged into %s first. Merging %s into this branch gave conflicts in:\n- %s\n\n"+
 		"Resolve every conflict so both changes work together, and remove all conflict markers. Do not run git commands that change state (no add, commit, merge or rebase): the tool finishes the merge.",
-		e.Proj.BaseBranch, e.Proj.BaseBranch, strings.Join(files, "\n- "))
+		e.base(t), e.base(t), strings.Join(files, "\n- "))
 	if _, err := e.run(ctx, t.ID, "resolve", st); err != nil {
 		git.AbortMerge(s.Worktree)
 		return err
@@ -932,15 +1004,21 @@ func (e *Engine) stepPrompt(step, def string) (string, error) {
 	return prompts.Load(filepath.Join(config.SMCDir(e.Proj.Dir), "prompts"), name)
 }
 
-func (e *Engine) stepCfg(step, sysPrompt, dir string) claude.Step {
+func (e *Engine) stepCfg(step, sysPrompt string, t *task.Task, dir string) claude.Step {
 	c := e.Proj.Steps[step]
+	var skip []string
+	if e.Proj.Repos[t.Repo].SkipClaudeMD {
+		// Only what is inside the worktree: the files above it still load.
+		skip = []string{filepath.Join(dir, "**")}
+	}
 	return claude.Step{
-		Dir:          dir,
-		Model:        c.Model,
-		SystemPrompt: sysPrompt,
-		MaxTurns:     c.MaxTurns,
-		MaxBudgetUSD: c.MaxBudgetUSD,
-		AllowedTools: append([]string(nil), c.AllowedTools...),
+		SkipInstructions: skip,
+		Dir:              dir,
+		Model:            c.Model,
+		SystemPrompt:     sysPrompt,
+		MaxTurns:         c.MaxTurns,
+		MaxBudgetUSD:     c.MaxBudgetUSD,
+		AllowedTools:     append([]string(nil), c.AllowedTools...),
 	}
 }
 

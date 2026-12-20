@@ -27,6 +27,7 @@ func TestDetect(t *testing.T) {
 	for addr, want := range map[string]string{
 		"https://www.github.com/me/repo":               GitHub,
 		"ssh://git@ssh.github.com:443/me/repo.git":     GitHub,
+		"git@ssh.bitbucket.org:me/repo.git":            Bitbucket,
 		"ssh://git@altssh.bitbucket.org:443/me/repo":   Bitbucket,
 		"ssh://git@altssh.bitbucket.org:443/me/r.git/": Bitbucket,
 	} {

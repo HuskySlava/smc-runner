@@ -85,7 +85,7 @@ func Detect(origin string) (string, error) {
 	switch host {
 	case "github.com", "www.github.com", "ssh.github.com":
 		return GitHub, nil
-	case "bitbucket.org", "altssh.bitbucket.org":
+	case "bitbucket.org", "ssh.bitbucket.org", "altssh.bitbucket.org":
 		return Bitbucket, nil
 	case "":
 		return "", errors.New("can't tell the code host from origin " + fix)

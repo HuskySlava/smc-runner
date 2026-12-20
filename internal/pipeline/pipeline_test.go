@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,11 +73,13 @@ type fakeHost struct {
 	human                    []codehost.Comment
 	byHand                   bool  // the PR was merged outside the tool
 	mergeableErr             error // Mergeable fails with it
+	base                     string
 }
 
 func (h *fakeHost) Check() error { return nil }
-func (h *fakeHost) CreateDraftPR(_, _, _, _, _ string) (int, string, bool, error) {
+func (h *fakeHost) CreateDraftPR(_, base, _, _, _ string) (int, string, bool, error) {
 	h.created++
+	h.base = base
 	return 1, "https://github.com/me/repo/pull/1", true, nil
 }
 func (h *fakeHost) Comment(_ string, _ int, body string) error {
@@ -222,6 +225,56 @@ func TestHappyPath(t *testing.T) {
 		}
 		if strings.HasSuffix(step, "-code.jsonl") && c.PermissionMode != "acceptEdits" {
 			t.Fatalf("code step mode = %q", c.PermissionMode)
+		}
+	}
+}
+
+// A repo with its own base_branch is branched from it and its PR targets it.
+func TestRepoBaseBranch(t *testing.T) {
+	v := newEnv(t, []string{"test -f dev.txt"})
+	repo := filepath.Join(v.e.Proj.Dir, "app")
+	for _, args := range [][]string{{"checkout", "-q", "-b", "dev"}, {"commit", "-q", "--allow-empty", "-m", "x"}} {
+		if _, err := git.Run(repo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(repo, "dev.txt"), []byte("dev\n"), 0o644)
+	for _, args := range [][]string{{"add", "."}, {"commit", "-q", "-m", "dev"}, {"push", "-q", "origin", "dev"}, {"checkout", "-q", "main"}} {
+		if _, err := git.Run(repo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := v.e.Proj.Repos["app"]
+	r.BaseBranch = "dev"
+	v.e.Proj.Repos["app"] = r
+
+	v.advance(t, state.PlanApproval)
+	v.decide(state.PlanApproval, true, "")
+	v.advance(t, state.CodeApproval) // the check passes only on a branch made from dev
+	if v.host.base != "dev" {
+		t.Fatalf("PR base = %q, want dev", v.host.base)
+	}
+}
+
+// skip_claude_md keeps every step from loading the instruction files inside
+// the task's worktree, and nothing else.
+func TestSkipClaudeMD(t *testing.T) {
+	v := newEnv(t, nil)
+	v.advance(t, state.PlanApproval)
+	for _, c := range v.fc.calls {
+		if c.SkipInstructions != nil {
+			t.Fatalf("nothing is skipped by default: %v", c.SkipInstructions)
+		}
+	}
+	r := v.e.Proj.Repos["app"]
+	r.SkipClaudeMD = true
+	v.e.Proj.Repos["app"] = r
+	n := len(v.fc.calls)
+	v.decide(state.PlanApproval, true, "")
+	s := v.advance(t, state.CodeApproval)
+	for _, c := range v.fc.calls[n:] {
+		if !slices.Equal(c.SkipInstructions, []string{filepath.Join(s.Worktree, "**")}) {
+			t.Fatalf("%s skips %v", filepath.Base(c.LogPath), c.SkipInstructions)
 		}
 	}
 }
@@ -851,6 +904,43 @@ func TestDependencies(t *testing.T) {
 	v.advance(t, state.Done)
 }
 
+// The planner is told what a human blocker did: it may not be in the repo.
+func TestHumanBlockerReachesThePlan(t *testing.T) {
+	v := newEnv(t, nil)
+	human := &task.Task{ID: "H-1", Title: "Apply", Human: true, Body: "Apply the migration to the database."}
+	v.t.DependsOn = []string{"H-1"}
+	tasks := map[string]*task.Task{"H-1": human, "SA-1": v.t}
+	v.e.Lookup = func(id string) *task.Task { return tasks[id] }
+
+	hv := &env{e: v.e, t: human, fc: v.fc, host: v.host}
+	hv.advance(t, state.Human)
+	hv.advance(t, state.Human) // still waiting for me
+	v.advance(t, state.New)
+	if len(v.fc.calls) != 0 {
+		t.Fatalf("nothing should run before the human task is done")
+	}
+	hv.decide(state.Human, true, "")
+	hv.advance(t, state.Done)
+	v.advance(t, state.PlanApproval)
+	if !strings.Contains(v.fc.calls[0].Prompt, "Apply the migration to the database.") {
+		t.Fatalf("plan prompt should say what the human did:\n%s", v.fc.calls[0].Prompt)
+	}
+}
+
+// An AI task that was already planned can't quietly become a human task: the
+// AI would go on and do the human's instructions.
+func TestHumanAfterAIStarted(t *testing.T) {
+	v := newEnv(t, nil)
+	v.advance(t, state.PlanApproval)
+	n := len(v.fc.calls)
+	v.t.Human = true
+	v.decide(state.PlanApproval, true, "")
+	s := v.advance(t, state.NeedsMe)
+	if len(v.fc.calls) != n || !strings.Contains(s.Reason, "human: true") {
+		t.Fatalf("calls %d → %d, reason %q", n, len(v.fc.calls), s.Reason)
+	}
+}
+
 func TestUnknownDependency(t *testing.T) {
 	v := newEnv(t, nil)
 	v.t.DependsOn = []string{"NOPE"}
@@ -1292,4 +1382,39 @@ func TestHumanPlanFeedbackOverridesFormat(t *testing.T) {
 	if !strings.Contains(review.Prompt, "Instructions from the human") || !strings.Contains(review.Prompt, "5 lines") {
 		t.Fatalf("the reviewer must see the human's instructions:\n%s", review.Prompt)
 	}
+}
+
+func TestCommitSummaryMustBeShort(t *testing.T) {
+	report := "SA-1 not implemented in this session. Blocked: the Bash tool is disabled here, so I could not read the worktree or run the checks."
+	for name, bad := range map[string]string{"report": report, "two lines": "Added the flag\nand more"} {
+		t.Run(name, func(t *testing.T) {
+			v := newEnv(t, nil)
+			v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+			v.fc.byStep["commit_message"] = func(claude.Step, int) *claude.Result {
+				return structured(map[string]string{"summary": bad})
+			}
+			s := v.advance(t, state.NeedsMe)
+			if v.host.merged != 0 || v.fc.count["commit_message"] != 2 || !strings.Contains(s.Reason, "summary") {
+				t.Fatalf("merged %d, asked %d, note %q", v.host.merged, v.fc.count["commit_message"], s.Reason)
+			}
+		})
+	}
+	t.Run("second answer is used", func(t *testing.T) {
+		v := newEnv(t, nil)
+		v.e.Proj.Approvals.Plan, v.e.Proj.Approvals.Code = "auto", "auto"
+		v.fc.byStep["commit_message"] = func(st claude.Step, n int) *claude.Result {
+			if n == 1 {
+				return structured(map[string]string{"summary": report})
+			}
+			// The second ask says what was wrong, or the same answer comes back.
+			if !strings.Contains(st.Prompt, "not usable") {
+				t.Errorf("second ask should say the first answer was not usable:\n%s", st.Prompt)
+			}
+			return structured(map[string]string{"summary": "Added the flag"})
+		}
+		v.advance(t, state.Done)
+		if v.host.merged != 1 || v.host.subject != "SA-1 - CLI - Added the flag" {
+			t.Fatalf("merged %d as %q", v.host.merged, v.host.subject)
+		}
+	})
 }

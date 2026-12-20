@@ -16,6 +16,9 @@ func (p *Project) Decide(id string, approve bool, msg, planEdit string) error {
 	if err != nil {
 		return err
 	}
+	if s.State == state.Human {
+		return fmt.Errorf("%s is a human task: mark it done instead", id)
+	}
 	if s.State != state.PlanApproval && s.State != state.CodeApproval {
 		return fmt.Errorf("%s is %s, not waiting for approval", id, s.State)
 	}
@@ -47,6 +50,30 @@ func (p *Project) Decide(id string, approve bool, msg, planEdit string) error {
 	p.Store.Event(id, "decision", detail)
 	p.Wake()
 	return nil
+}
+
+// MarkDone says that the human task was done, so the tasks after it can move.
+func (p *Project) MarkDone(id string) error {
+	s, err := p.Store.Get(id)
+	if err != nil {
+		return err
+	}
+	if err := MarkDone(p.Store, s); err != nil {
+		return err
+	}
+	p.Wake()
+	return nil
+}
+
+// MarkDone is the part of Project.MarkDone that `smc done` shares.
+func MarkDone(store *state.Store, s *state.Task) error {
+	if s.State != state.Human {
+		return fmt.Errorf("%s is %s, not a human task that waits to be marked done", s.ID, s.State)
+	}
+	if err := store.Decide(state.Decision{TaskID: s.ID, Gate: state.Human, Approve: true}); err != nil {
+		return err
+	}
+	return store.Event(s.ID, "decision", "marked done by me")
 }
 
 // Retry sends a stuck task back to where it got stuck, with an optional hint.

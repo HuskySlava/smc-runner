@@ -284,6 +284,34 @@ func TestPagesAndApproval(t *testing.T) {
 }
 
 // The task id in a log or plan address must not lead out of the task's folder.
+func TestHumanTaskPage(t *testing.T) {
+	s, h, hub := setup(t)
+	p := hub.Project("shop")
+	src := "---\nid: H\ntitle: Apply\nhuman: true\n---\nApply the <b>migration</b>.\n"
+	if err := os.WriteFile(filepath.Join(config.SMCDir(p.Dir()), "tasks", "H.md"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.Wake()
+	waitState(t, hub, "H", state.Human)
+
+	_, body := get(t, h, "/p/shop/t/H")
+	wantIn(t, body, "What to do", "Apply the &lt;b&gt;migration&lt;/b&gt;.", "Mark done", "human task")
+	_, body = get(t, h, "/p/shop")
+	if g := ganttOn(t, body)["H"]; g.Icon != "you" || g.Live == nil || g.Live.Text != "human task needs you" || g.Repo != "human" {
+		t.Fatalf("H: %+v", g)
+	}
+	// Like every POST, it needs the token.
+	if w := post(h, "127.0.0.1:7777", "/p/shop/t/H/done", url.Values{}); w.Code != 403 {
+		t.Fatalf("post without token: %d", w.Code)
+	}
+	post(h, "127.0.0.1:7777", "/p/shop/t/H/done", url.Values{"token": {s.token}, "gate": {"human"}})
+	waitState(t, hub, "H", state.Done)
+	_, body = get(t, h, "/p/shop/t/H")
+	if strings.Contains(body, "Mark done") {
+		t.Fatalf("a done task must not offer the button")
+	}
+}
+
 func TestFilesOnlyOfKnownTasks(t *testing.T) {
 	_, h, hub := setup(t)
 	dir := hub.Project("shop").Dir()

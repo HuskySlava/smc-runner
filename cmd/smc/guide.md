@@ -24,7 +24,7 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
 
 ## Wizard steps
 
-1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. GitHub (github.com) and Bitbucket Cloud (bitbucket.org) work; company-hosted Bitbucket doesn't. For Bitbucket repos, also go through "Bitbucket setup" below. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
+1. **Find the repos.** List the subfolders that are git repos (`<dir>/.git` exists). For each one, check that `git -C <dir> remote get-url origin` points to a supported code host, and find the default branch. If the repos don't share one base branch, set `base_branch:` for the repos that differ. GitHub (github.com) and Bitbucket Cloud (bitbucket.org) work; company-hosted Bitbucket doesn't. For Bitbucket repos, also go through "Bitbucket setup" below. If the address uses an SSH alias (e.g. `git@work-github:me/repo.git`), ask which host it is and set `host:` for that repo in project.yaml. Tell the human what you found.
 2. **Checks per repo.** Propose the commands that must pass before a PR opens, based on what's there:
    - `go.mod` → `go test ./...`, `go vet ./...`
    - `package.json` → the `test`, `lint` and `typecheck` scripts that exist, e.g. `npm test`, `npm run lint`
@@ -66,6 +66,8 @@ repos:                                  # keys = subfolder names; every task's r
       - go vet ./...
   frontend:
     host: github                        # optional: github | bitbucket; set it only when origin is an SSH alias
+    base_branch: dev                    # optional: this repo's PRs target and merge into another branch
+    skip_claude_md: true                # optional: the AI doesn't load this repo's own CLAUDE.md and AGENTS.md files
     checks:
       - npm test
       - npm run lint
@@ -117,10 +119,31 @@ Done when: a test shows the 6th attempt within a minute gets 429.
 
 - `id`: unique, stable, no spaces (e.g. `CT-12`). It names the branch and starts the commit message.
 - `title`: the main topic, 1–3 words (it becomes `{title}` in the commit).
-- `repo`: one key from `repos:` in project.yaml.
+- `repo`: one key from `repos:` in project.yaml. Not needed for a human task (below).
 - `depends_on`: ids that must merge first. Use `[]` or leave it out for none. No cycles.
 - `jira`: optional Jira issue key, like `CT-12`. The AI then also gets the issue's title and description; where they disagree with this file, this file wins. The issue also moves as the task moves (see "Jira statuses"). Needs the `jira:` block in the global config and `SMC_JIRA_TOKEN` (see the README).
 - Body: what to build and how to tell it's done. It can be empty only if the task has a `jira` link. The planning AI reads only this, the linked issue, the code, and its blockers' plans, so be specific.
+
+### Human tasks
+
+For work the AI must not or cannot do (apply a migration, decide something, a task another person does), write a human task. The tasks that depend on it wait until the human marks it done.
+
+```markdown
+---
+id: BE-12-apply
+title: Apply migration
+human: true
+depends_on: [BE-12]
+---
+1. Run the migration of BE-12 on the database.
+2. Refresh the schema file in the backend repo and push it.
+Done when: the new table shows in the schema file on the base branch.
+```
+
+- `human: true` makes it one. `repo` is optional and only shown. `jira` is optional and only a link: smc never reads or moves that issue.
+- The body is required: short, numbered instructions a person can follow without asking, and how to tell it is done.
+- Its turn comes when all its blockers are merged. It is marked done on its page or with `smc done <project dir> <id>`; `approvals: auto` doesn't skip it.
+- Dependents don't start before that, not even their plans. So also use one in front of a task whose description isn't decided yet ("settle the open matters of X").
 
 To create a task file from a Jira issue, run `smc jira add <KEY> --repo <name>` in this folder (`--repo` is optional with one repo; `--project <dir>` picks another folder). It writes `.smc/tasks/<KEY>.md` with the issue's title, `depends_on: []` and an empty body. Then shorten the title and fill in `depends_on`.
 

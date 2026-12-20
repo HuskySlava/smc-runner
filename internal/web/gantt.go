@@ -9,6 +9,7 @@ import (
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
+	"smc-runner/internal/task"
 )
 
 // ganttData is what gantt.js draws. Times are Unix milliseconds; 0 = still
@@ -116,7 +117,7 @@ func buildGantt(proj string, tasks []scheduler.TaskView, tl scheduler.Timeline, 
 		t := ganttTask{
 			ID:    v.Task.ID,
 			Title: v.Task.Title,
-			Repo:  v.Task.Repo,
+			Repo:  repoText(v.Task),
 			URL:   "/p/" + url.PathEscape(proj) + "/t/" + url.PathEscape(v.Task.ID),
 			After: strings.Join(v.Task.DependsOn, ", "),
 			Note:  v.Note,
@@ -147,6 +148,8 @@ func buildGantt(proj string, tasks []scheduler.TaskView, tl scheduler.Timeline, 
 			gate, auto = "plan", autoPlan
 		case state.CodeApproval:
 			gate, auto = "PR", autoCode
+		case state.Human:
+			gate = "human task"
 		}
 		// Not v.NeedsMe: a cancelled blocker sets that too.
 		gateNeedsMe := gate != "" && !v.Decision && !auto
@@ -168,6 +171,14 @@ func buildGantt(proj string, tasks []scheduler.TaskView, tl scheduler.Timeline, 
 		d.Tasks = append(d.Tasks, t)
 	}
 	return d
+}
+
+// repoText is what the row shows as the repo: a human task says so.
+func repoText(t *task.Task) string {
+	if !t.Human {
+		return t.Repo
+	}
+	return strings.TrimSpace("human " + t.Repo)
 }
 
 func ganttBars(phases []pipeline.Phase, gateNeedsMe, autoGate, jiraWait bool) []ganttBar {
@@ -212,6 +223,9 @@ func (t *ganttTask) show(v scheduler.TaskView, phases []pipeline.Phase, off []pi
 		t.Live = &ganttLive{Style: "muted", Text: "cancelled"}
 	case st == state.Done:
 		t.Icon, t.IconLabel, t.Merged = "done", "merged", true
+		if v.Task.Human {
+			t.IconLabel = "done"
+		}
 		if n := len(phases); n > 0 {
 			t.MergedAt = ms(phases[n-1].End)
 		}

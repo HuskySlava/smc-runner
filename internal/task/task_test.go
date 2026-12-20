@@ -63,3 +63,17 @@ func TestLoadSample(t *testing.T) {
 		t.Fatalf("got %v %v", ts, err)
 	}
 }
+
+func TestParseHuman(t *testing.T) {
+	tk, err := Parse("H.md", []byte("---\nid: H-1\ntitle: Apply\nhuman: true\njira: BE-12\n---\nRun the migration.\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No repo needed, and the issue is only a link: nothing reads or moves it.
+	if !tk.Human || tk.Repo != "" || tk.Jira != "" || tk.JiraLink != "BE-12" || tk.Body != "Run the migration." {
+		t.Fatalf("bad human task: %+v", tk)
+	}
+	if _, err := Parse("H.md", []byte("---\nid: H-1\ntitle: Apply\nhuman: true\njira: BE-12\n---\n")); err == nil {
+		t.Fatal("a human task with no instructions must be refused")
+	}
+}

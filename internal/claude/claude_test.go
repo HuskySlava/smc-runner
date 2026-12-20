@@ -46,6 +46,10 @@ func TestArgs(t *testing.T) {
 	if i := slices.Index(none, "--settings"); i < 0 || none[i+1] != `{"showThinkingSummaries":true}` {
 		t.Fatalf("every step should ask for thinking summaries: %v", none)
 	}
+	skip := Step{Prompt: "x", SkipInstructions: []string{"/w/**"}}.Args()
+	if i := slices.Index(skip, "--settings"); i < 0 || skip[i+1] != `{"showThinkingSummaries":true,"claudeMdExcludes":["/w/**"]}` {
+		t.Fatalf("skipped instruction files should be in the settings: %v", skip)
+	}
 }
 
 func TestApply(t *testing.T) {

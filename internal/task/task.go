@@ -23,9 +23,13 @@ type Task struct {
 	Repo      string   `yaml:"repo"`
 	DependsOn []string `yaml:"depends_on"`
 	Jira      string   `yaml:"jira"` // optional issue key; its text is added to the body
-	Body      string   `yaml:"-"`
-	Path      string   `yaml:"-"`
-	Hash      string   `yaml:"-"` // of the file; a change makes an unstarted plan stale
+	// A human does the task, not the AI: the body is the instructions, and I
+	// mark it done. Repo is optional and only shown.
+	Human    bool   `yaml:"human"`
+	JiraLink string `yaml:"-"` // a human task's jira key: only a link, never read or moved
+	Body     string `yaml:"-"`
+	Path     string `yaml:"-"`
+	Hash     string `yaml:"-"` // of the file; a change makes an unstarted plan stale
 }
 
 // Parse reads one task file.
@@ -50,8 +54,10 @@ func Parse(path string, data []byte) (*Task, error) {
 		return nil, fmt.Errorf("%s: id is required", path)
 	case t.Title == "":
 		return nil, fmt.Errorf("%s: title is required", path)
-	case t.Repo == "":
+	case t.Repo == "" && !t.Human:
 		return nil, fmt.Errorf("%s: repo is required", path)
+	case t.Body == "" && t.Human:
+		return nil, fmt.Errorf("%s: a human task needs instructions in its body", path)
 	case t.Body == "" && t.Jira == "":
 		return nil, fmt.Errorf("%s: description is empty", path)
 	}
@@ -59,6 +65,10 @@ func Parse(path string, data []byte) (*Task, error) {
 		if err := jira.CheckKey(t.Jira); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+	}
+	if t.Human {
+		// Everything that reads or moves issues goes by Jira: keep it empty.
+		t.JiraLink, t.Jira = t.Jira, ""
 	}
 	return t, nil
 }
