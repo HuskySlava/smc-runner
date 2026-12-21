@@ -54,6 +54,7 @@ type Project struct {
 	log       *ring
 	wake      chan struct{}
 	wg        sync.WaitGroup
+	makeMu    sync.Mutex // one MakeTask at a time
 }
 
 // failure is a task that smc itself failed on (the store, a file), and when to
@@ -117,6 +118,7 @@ type Snapshot struct {
 	Log     []string
 	Running int          // while paused: what is still finishing
 	Pause   *state.Pause // nil = not paused
+	Review  ReviewView
 }
 
 // Shared is what every project's engine shares.
@@ -707,6 +709,7 @@ func (p *Project) Snapshot() Snapshot {
 		snap.LoadErr = loadErr.Error()
 	}
 	snap.Pause, _ = p.Store.Paused() // Tick reports the error
+	snap.Review = p.viewReview()
 	depth := depths(tasks)
 	states := map[string]*state.Task{}
 	for _, t := range tasks {

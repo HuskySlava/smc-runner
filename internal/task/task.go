@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -71,6 +73,50 @@ func Parse(path string, data []byte) (*Task, error) {
 		t.JiraLink, t.Jira = t.Jira, ""
 	}
 	return t, nil
+}
+
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// CheckID refuses an id that can't be a file name, a folder and part of a git
+// branch. Parse doesn't use it, so files written by hand before still load.
+func CheckID(id string) error {
+	switch {
+	case id == "":
+		return errors.New("the task needs an id")
+	case len(id) > 64:
+		return errors.New("the task id is longer than 64 characters")
+	case !idPattern.MatchString(id), strings.Contains(id, ".."), strings.HasSuffix(id, "."), strings.HasSuffix(id, ".lock"):
+		return fmt.Errorf("%q can't be a task id: use letters, digits, - and _, such as CT-12", id)
+	}
+	return nil
+}
+
+// Format writes a task file that Parse reads back the same.
+func Format(id, title, repo string, dependsOn []string, body string) ([]byte, error) {
+	title = strings.Join(strings.Fields(title), " ")
+	body = strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	head, err := yaml.Marshal(struct {
+		ID        string    `yaml:"id"`
+		Title     yaml.Node `yaml:"title"`
+		Repo      string    `yaml:"repo"`
+		DependsOn []string  `yaml:"depends_on"`
+	}{
+		ID:    id,
+		Title: yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: title},
+		Repo:  repo, DependsOn: append([]string{}, dependsOn...), // [] and not null
+	})
+	if err != nil {
+		return nil, err
+	}
+	data := []byte("---\n" + string(head) + "---\n" + body + "\n")
+	t, err := Parse(id+".md", data)
+	if err != nil {
+		return nil, err
+	}
+	if t.ID != id || t.Title != title || t.Repo != repo || t.Body != body || !slices.Equal(t.DependsOn, dependsOn) {
+		return nil, fmt.Errorf("can't write task %s safely; create its file by hand", id)
+	}
+	return data, nil
 }
 
 // LoadDir reads every *.md in dir, sorted by id. A broken or duplicate file

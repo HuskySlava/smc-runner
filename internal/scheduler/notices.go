@@ -37,9 +37,10 @@ type Notices struct {
 }
 
 type seenProject struct {
-	start time.Time
-	tasks map[string]seenTask
-	moved bool // a task finished since the last "finished" notification
+	start  time.Time
+	tasks  map[string]seenTask
+	moved  bool // a task finished since the last "finished" notification
+	review int  // the newest finished review so far
 }
 
 type seenTask struct {
@@ -68,6 +69,17 @@ func (n *Notices) observe(snap Snapshot, now time.Time) {
 			n.projects = map[string]*seenProject{}
 		}
 		n.projects[snap.Dir] = p
+	}
+
+	if r := snap.Review.Last; r != nil && r.Number > p.review {
+		p.review = r.Number
+		if !first && r.Ended.After(p.start) {
+			body := "See the project's page."
+			if r.Status == state.ReviewFailed {
+				body = short(r.Reason)
+			}
+			n.Notifier.Send("smc: review of "+snap.Name+" "+snap.Review.Result(), body)
+		}
 	}
 
 	present := map[string]bool{}

@@ -249,6 +249,46 @@ func TestPauseNotices(t *testing.T) {
 		"smc: work resumed | The pause on the Claude usage limit is over.")
 }
 
+func TestReviewNotices(t *testing.T) {
+	ended := func(n int, status, reason string, found int, at time.Time) Snapshot {
+		s := snapOf("app", view("A", state.Coding, time.Time{}))
+		s.Review = ReviewView{Last: &state.Review{Number: n, Status: status, Reason: reason, Ended: at}, Found: found}
+		return s
+	}
+	old, at := t0.Add(-time.Hour), t0.Add(time.Minute)
+	const page = " | See the project's page."
+
+	n, f := newNotices()
+	for _, s := range []Snapshot{
+		ended(1, state.ReviewDone, "", 2, old), // before smc started
+		ended(2, state.ReviewDone, "", 5, at),
+		ended(3, state.ReviewDone, "", 1, at),
+		ended(4, state.ReviewDone, "", 0, at),
+		ended(5, state.ReviewFailed, "no\n usable answer", 0, at),
+	} {
+		if s.Review.Last.Number == 3 {
+			s.LoadErr = "B.md: broken"
+		}
+		for range 3 {
+			see(n, t0, s)
+		}
+	}
+	wantSent(t, f, "smc: review of app found 5 things"+page, "smc: review of app found 1 thing"+page,
+		"smc: review of app found nothing"+page, "smc: review of app failed | no usable answer")
+
+	// After a restart, also if I haven't opened it yet.
+	n, f = newNotices()
+	see(n, t0, ended(5, state.ReviewDone, "", 5, old))
+	see(n, at, ended(5, state.ReviewDone, "", 5, old))
+	wantSent(t, f)
+
+	// The first one ever.
+	n, f = newNotices()
+	see(n, t0, snapOf("app"))
+	see(n, at, ended(1, state.ReviewDone, "", 5, at))
+	wantSent(t, f, "smc: review of app found 5 things"+page)
+}
+
 // claudeFunc runs a check before each AI step.
 type claudeFunc func(context.Context, claude.Step) (*claude.Result, error)
 

@@ -82,6 +82,7 @@ label { display: block; margin: 10px 0 4px; font-weight: 600; font-size: 13px; }
 button { padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
 button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
 button.danger { color: var(--bad); }
+button:disabled { color: var(--muted); cursor: default; }
 .gate { background: var(--card); border: 1px solid var(--you); border-radius: 8px; padding: 4px 16px 16px; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 8px 0; }
 .facts dt { color: var(--muted); }
@@ -116,6 +117,14 @@ details { margin: 6px 0; }
 #now-lines time { flex: none; width: 5ch; color: var(--muted); font-variant-numeric: tabular-nums; }
 #now-lines span { min-width: 0; overflow-wrap: anywhere; }
 #now-lines .err { color: var(--bad); }
+
+/* A project review's findings. */
+.severity { text-transform: capitalize; }
+.finding { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin: 10px 0; }
+.finding h3 { font-size: 14px; margin: 0; }
+.finding p, .finding ul { margin: 6px 0; }
+.finding.dismissed { color: var(--muted); }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* How it is going, above the gantt. A narrow screen wraps between the counts
    and windows; the bars shrink before the text does. */

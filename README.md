@@ -219,10 +219,21 @@ Stop with Ctrl-C at any time. Running it again continues where it stopped.
 
 The AI review of a task sees only that task, so it can't see flaws between tasks. A project review reads the merged code of every repo, with the whole gantt in view, and reports what doesn't fit together.
 
+Press **Review project** on the project's page at any time: while tasks run, while the project is paused, or after the gantt finished. Or use the terminal:
+
 ```sh
 smc review <project>      # asks for a review and prints its number
 smc review <project> 3    # prints review 3: its status, summary and findings
 ```
+
+While a review is asked for or running, the button shows for how long, or what the review waits for. When it ends, a banner above the gantt says what it found, until you open the review, and `smc serve` sends a desktop notification.
+
+"reviews" on the project's page lists all reviews. A review's page shows its summary, its log and the findings, most severe first. For each finding you can:
+
+- **Make task:** choose the id (by default `<PREFIX>-R<review>-<finding>`, with the most common id prefix of the project), the title, the repo and `depends_on`. It writes `.smc/tasks/<id>.md`: what is wrong, where, what to change, and which review found it. An id that is or was in use is refused. **The new task starts by itself, like any other, unless the project is paused.**
+- **Dismiss** it, with a note if you like. Dismissed findings are listed at the bottom, and you can reopen them.
+
+How it works:
 
 - **Who runs it:** a running `smc serve` or `smc run <project>`, or the next one you start. One review at a time per project. It counts against the step limits and waits while work is paused on the Claude usage limit. It also runs while you have the project paused.
 - **The spec:** write `.smc/SPEC.md` to say what the project is, how its repos fit together, what matters most, and what is out of scope. `smc init` writes a template: fill it in, because the review gets the file as it is. smc never changes it, and without it the review still runs.
@@ -236,7 +247,7 @@ smc review <project> 3    # prints review 3: its status, summary and findings
   ```
 
 - **Prompt:** `.smc/prompts/project-review.md` replaces the built-in one.
-- **Findings stay on this computer.** They are saved in the project's `state.db` and are never sent to the code host, put in a PR, or given to the steps that work on tasks. Only the next project review sees them.
+- **Findings stay on this computer.** They are saved in the project's `state.db` and are never sent to the code host, put in a PR, or given to the steps that work on tasks. Only the next project review sees them. The exception is a finding you make into a task: that task goes through the normal flow, so its plan and PR can be public.
 - **If it fails** or smc stops during it, the review is marked failed with the reason. Ask for a new one.
 
 Its cost has its own line in the report, and its log is in `.smc/logs/_review/<n>/`.
@@ -247,6 +258,7 @@ While `smc serve` runs, it shows a desktop notification (macOS and Linux) when:
 
 - tasks start needing you: a plan or PR to approve, stuck, or can't be scheduled. Tasks within a few seconds share one notification.
 - a whole gantt is finished: every task is merged or cancelled.
+- a [project review](#project-review) ends, with how many things it found.
 - work pauses on the Claude usage limit (with the time it continues), and when it resumes.
 - Claude usage passes another `usage_step` percent of the 5-hour or the weekly limit.
 

@@ -129,6 +129,117 @@ func TestKnownFindings(t *testing.T) {
 	}
 }
 
+func TestSeeReview(t *testing.T) {
+	s := open(t)
+	n := ask(t, s)
+	signals := 0
+	s.OnChange = func() { signals++ }
+	see := func(at time.Time, wantSignals int) {
+		t.Helper()
+		if err := s.SeeReview(n, at); err != nil || signals != wantSignals {
+			t.Fatalf("%v, %d signals, want %d", err, signals, wantSignals)
+		}
+	}
+	see(time.Now(), 0)
+	start(t, s, n)
+	signals = 0
+	see(time.Now(), 0)
+	if r, _ := s.Review(n); !r.SeenAt.IsZero() {
+		t.Fatal("seen before it ended")
+	}
+	if err := s.FinishReview(n, ReviewFailed, "x", "", nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	signals = 0
+	at := time.Now()
+	see(at, 1)
+	see(at.Add(time.Hour), 1) // else an open page would refresh itself forever
+	if r, _ := s.Review(n); !r.SeenAt.Equal(at) {
+		t.Fatalf("seen at %s, want %s", r.SeenAt, at)
+	}
+}
+
+func TestFindingStatus(t *testing.T) {
+	s := open(t)
+	n := ask(t, s)
+	start(t, s, n)
+	if err := s.FinishReview(n, ReviewDone, "", "", []Finding{{Key: "a"}, {Key: "b"}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fs, _ := s.Findings(n)
+	id := fs[0].ID
+	want := func(status, taskID, note string) {
+		t.Helper()
+		f, err := s.Finding(id)
+		if err != nil || f == nil || f.Status != status || f.TaskID != taskID || f.Note != note {
+			t.Fatalf("got %+v %v, want %s %q %q", f, err, status, taskID, note)
+		}
+	}
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("not refused")
+		}
+	}
+	refused(s.ReopenFinding(id)) // it is open
+	ok(s.DismissFinding(id, "on purpose"))
+	want(FindingDismissed, "", "on purpose")
+	refused(s.DismissFinding(id, "again"))
+	refused(s.SetFindingTask(id, "A-1"))
+	ok(s.ReopenFinding(id))
+	want(FindingOpen, "", "")
+	ok(s.SetFindingTask(id, "A-1"))
+	want(FindingTask, "A-1", "")
+	refused(s.SetFindingTask(id, "A-2"))
+	refused(s.DismissFinding(id, ""))
+	refused(s.ReopenFinding(id))
+	want(FindingTask, "A-1", "")
+	if f, _ := s.Finding(fs[1].ID); f.Status != FindingOpen {
+		t.Fatalf("the other one changed: %+v", f)
+	}
+	if f, err := s.Finding(999); f != nil || err != nil {
+		t.Fatalf("got %+v %v", f, err)
+	}
+}
+
+// A database from the first smc with reviews.
+func TestOpenAddsReviewColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := ask(t, s)
+	start(t, s, n)
+	if err := s.FinishReview(n, ReviewDone, "", "All good.", []Finding{{Key: "a", Title: "One"}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE reviews DROP COLUMN seen_at; ALTER TABLE findings DROP COLUMN note`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for range 2 { // the second time there is nothing to add
+		if s, err = Open(path); err != nil {
+			t.Fatal(err)
+		}
+		r, err := s.Review(n)
+		if err != nil || r.Summary != "All good." || !r.SeenAt.IsZero() {
+			t.Fatalf("got %+v %v", r, err)
+		}
+		fs, err := s.Findings(n)
+		if err != nil || len(fs) != 1 || fs[0].Title != "One" || fs[0].Note != "" {
+			t.Fatalf("got %+v %v", fs, err)
+		}
+		s.Close()
+	}
+}
+
 // A database from an smc that had no reviews yet, at the same version.
 func TestOpenAddsReviewTables(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")

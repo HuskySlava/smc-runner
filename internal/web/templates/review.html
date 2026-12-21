@@ -1,0 +1,68 @@
+{{define "review.html"}}{{template "head" .}}
+{{with .Data}}{{$base := printf "/p/%s/reviews/%d" .Proj .Review.Number}}
+<div class="title-row">
+  <h1>Review {{.Review.Number}} · {{.Proj}}</h1>
+  <span id="state" data-live data-gate="{{.Review.Status}}"><span class="badge {{.Review.Class}}">{{.Review.Status}}</span></span>
+</div>
+<section id="facts" data-live>
+  <dl class="facts">
+    <dt>Asked</dt><dd>{{when .Review.Asked}}</dd>
+    {{if not .Review.Started.IsZero}}<dt>Started</dt><dd>{{when .Review.Started}}</dd>{{end}}
+    <dt>Time</dt><dd>{{.Review.Time}}</dd>
+    {{with .Review.Model}}<dt>Model</dt><dd>{{.}}</dd>{{end}}
+    {{if not .Review.Ended.IsZero}}<dt>Cost</dt><dd>{{money .Review.CostUSD}} <span class="muted small">(list-price estimate, not your bill)</span></dd>{{end}}
+    {{if .Logs}}<dt>Log</dt><dd>{{range .Logs}}<a href="{{$base}}/log/{{.}}">{{.}}</a> {{end}}</dd>{{end}}
+  </dl>
+  {{with .Wait}}<p class="flash">It waits: {{.}}</p>{{end}}
+  {{with .Review.Reason}}<p class="flash err">Failed: {{.}}</p>{{end}}
+  {{with .Review.Summary}}<p class="text">{{.}}</p>{{end}}
+</section>
+
+{{/* Not data-live, so typing is never lost. The page reloads when the review ends. */}}
+{{if and (eq .Review.Status "done") (not .Review.Found)}}<p class="muted">It found nothing.</p>{{end}}
+{{range .Groups}}
+<h2 class="severity">{{.Severity}}</h2>
+{{range .Findings}}{{$at := printf "%s/findings/%d" $base .ID}}
+<article class="finding">
+  {{template "finding" .}}
+  {{if eq .Status "open"}}
+  <details>
+    <summary>Make task</summary>
+    <form method="post" action="{{$at}}/task" data-track>
+      <input type="hidden" name="token" value="{{$.Token}}">
+      <label>Id <input type="text" name="id" value="{{.DefaultID}}" required></label>
+      <label>Title <input type="text" name="title" value="{{.Title}}" required></label>
+      <label>Repo <select name="repo">{{$repo := .Repo}}{{range $.Data.Repos}}<option{{if eq . $repo}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+      <label>Depends on <span class="muted small">(ids of tasks that must merge first; optional)</span> <input type="text" name="depends_on"></label>
+      <div class="row"><button class="primary">Make task</button></div>
+    </form>
+  </details>
+  <form method="post" action="{{$at}}/dismiss" class="row" data-track>
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <input type="text" name="note" placeholder="Note (optional)" aria-label="Note">
+    <button>Dismiss</button>
+  </form>
+  {{else if .TaskID}}<p>Made into {{if .Made.URL}}<a href="{{.Made.URL}}">task {{.Made.ID}}</a>{{else}}task {{.Made.ID}}{{end}}</p>{{end}}
+</article>
+{{end}}{{end}}
+
+{{if .Dismissed}}
+<h2>Dismissed</h2>
+{{range .Dismissed}}
+<article class="finding dismissed">
+  {{template "finding" .}}
+  {{with .Note}}<p class="text"><b>Your note:</b> {{.}}</p>{{end}}
+  <form method="post" action="{{$base}}/findings/{{.ID}}/reopen">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <button>Reopen</button>
+  </form>
+</article>
+{{end}}{{end}}
+{{end}}
+{{template "foot" .}}{{end}}
+
+{{define "finding"}}<h3>{{.N}}. {{.Title}}</h3>
+  <p class="small muted">{{.Severity}} · {{.Repo}}{{if .Involved}} · tasks: {{range $i, $t := .Involved}}{{if $i}}, {{end}}{{if .URL}}<a href="{{.URL}}">{{.ID}}</a>{{else}}{{.ID}}{{end}}{{end}}{{end}}</p>
+  <ul class="plain small">{{range .Files}}<li><code>{{.}}</code></li>{{end}}</ul>
+  <p class="text"><b>Problem:</b> {{.Problem}}</p>
+  <p class="text"><b>Fix:</b> {{.Fix}}</p>{{end}}

@@ -32,6 +32,7 @@ type Review struct {
 	Summary               string
 	Model                 string
 	CostUSD               float64
+	SeenAt                time.Time // when I first opened its page after it ended; zero = not yet
 }
 
 // Finding is one problem a review found. The JSON names are those of the
@@ -49,6 +50,7 @@ type Finding struct {
 	Fix      string        `json:"fix"`
 	Status   string        `json:"-"`
 	TaskID   string        `json:"-"`
+	Note     string        `json:"-"` // why I dismissed it; may be empty
 }
 
 // FindingFile is a place in the finding's repo.
@@ -180,7 +182,21 @@ func (s *Store) InterruptReviews(at time.Time) error {
 	return s.changed(nil)
 }
 
-const reviewColumns = `number, asked_at, started_at, ended_at, status, reason, summary, model, cost_usd`
+// SeeReview records that I opened the page of a finished review.
+func (s *Store) SeeReview(n int, at time.Time) error {
+	res, err := s.db.Exec(`UPDATE reviews SET seen_at = ? WHERE number = ? AND seen_at = '' AND status IN (?, ?)`,
+		stamp(at), n, ReviewDone, ReviewFailed)
+	if err != nil {
+		return err
+	}
+	// No signal without a change: the open page would refresh itself forever.
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return s.changed(nil)
+}
+
+const reviewColumns = `number, asked_at, started_at, ended_at, status, reason, summary, model, cost_usd, seen_at`
 
 // Reviews returns every review, oldest first.
 func (s *Store) Reviews() ([]Review, error) {
@@ -205,23 +221,56 @@ func (s *Store) reviews(query string, args ...any) ([]Review, error) {
 	var out []Review
 	for rows.Next() {
 		var r Review
-		var asked, started, ended string
-		if err := rows.Scan(&r.Number, &asked, &started, &ended, &r.Status, &r.Reason, &r.Summary, &r.Model, &r.CostUSD); err != nil {
+		var asked, started, ended, seen string
+		if err := rows.Scan(&r.Number, &asked, &started, &ended, &r.Status, &r.Reason, &r.Summary, &r.Model, &r.CostUSD, &seen); err != nil {
 			return nil, err
 		}
 		r.Asked, _ = time.Parse(time.RFC3339Nano, asked)
 		r.Started, _ = time.Parse(time.RFC3339Nano, started) // stays zero while empty
 		r.Ended, _ = time.Parse(time.RFC3339Nano, ended)
+		r.SeenAt, _ = time.Parse(time.RFC3339Nano, seen)
 		out = append(out, r)
 	}
 	return out, rows.Err()
 }
 
-const findingColumns = `id, review, key, title, repo, severity, files, tasks, problem, fix, status, task_id`
+const findingColumns = `id, review, key, title, repo, severity, files, tasks, problem, fix, status, task_id, note`
 
 // Findings returns a review's findings, most severe first.
 func (s *Store) Findings(review int) ([]Finding, error) {
 	return s.findings(`SELECT `+findingColumns+` FROM findings WHERE review = ? ORDER BY id`, review)
+}
+
+// Finding returns one finding, or nil if there is none with this id.
+func (s *Store) Finding(id int64) (*Finding, error) {
+	fs, err := s.findings(`SELECT `+findingColumns+` FROM findings WHERE id = ?`, id)
+	if err != nil || len(fs) == 0 {
+		return nil, err
+	}
+	return &fs[0], nil
+}
+
+// SetFindingTask records that an open finding was made into a task.
+func (s *Store) SetFindingTask(id int64, taskID string) error {
+	return s.moveFinding(id, FindingOpen, FindingTask, taskID, "")
+}
+
+// DismissFinding sets an open finding aside, with an optional note.
+func (s *Store) DismissFinding(id int64, note string) error {
+	return s.moveFinding(id, FindingOpen, FindingDismissed, "", note)
+}
+
+// ReopenFinding takes a dismissal back.
+func (s *Store) ReopenFinding(id int64) error {
+	return s.moveFinding(id, FindingDismissed, FindingOpen, "", "")
+}
+
+func (s *Store) moveFinding(id int64, from, to, taskID, note string) error {
+	if err := mustUpdate(s.db.Exec(`UPDATE findings SET status = ?, task_id = ?, note = ? WHERE id = ? AND status = ?`,
+		to, taskID, note, id, from)); err != nil {
+		return fmt.Errorf("change a finding that is %s: %w", from, err)
+	}
+	return s.changed(nil)
 }
 
 // KnownFindings returns the findings of all reviews, oldest first. One found
@@ -242,7 +291,7 @@ func (s *Store) findings(query string, args ...any) ([]Finding, error) {
 		var f Finding
 		var files, tasks string
 		if err := rows.Scan(&f.ID, &f.Review, &f.Key, &f.Title, &f.Repo, &f.Severity, &files, &tasks,
-			&f.Problem, &f.Fix, &f.Status, &f.TaskID); err != nil {
+			&f.Problem, &f.Fix, &f.Status, &f.TaskID, &f.Note); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(files), &f.Files); err != nil {

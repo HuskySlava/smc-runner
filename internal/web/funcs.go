@@ -179,14 +179,7 @@ func resets(t time.Time) string {
 // waitText says what a task that can't go on waits for, or "".
 func waitText(v scheduler.TaskView, now time.Time) string {
 	if v.Wait != nil {
-		until := v.Wait.Until.Local()
-		switch {
-		case v.Wait.Until.IsZero():
-			return "waiting for a free slot"
-		case until.Format(time.DateOnly) == now.Local().Format(time.DateOnly):
-			return "Claude limit, until " + until.Format("15:04")
-		}
-		return "Claude limit, until " + until.Format("Jan 2 15:04")
+		return stepWaitText(v.Wait, now)
 	}
 	if len(v.HeldBy) == 0 {
 		return ""
@@ -199,6 +192,18 @@ func waitText(v scheduler.TaskView, now time.Time) string {
 		text += fmt.Sprintf(" +%d", n)
 	}
 	return text
+}
+
+// stepWaitText says what a running step waits for.
+func stepWaitText(w *pipeline.Waiting, now time.Time) string {
+	until := w.Until.Local()
+	switch {
+	case w.Until.IsZero():
+		return "waiting for a free slot"
+	case until.Format(time.DateOnly) == now.Local().Format(time.DateOnly):
+		return "Claude limit, until " + until.Format("15:04")
+	}
+	return "Claude limit, until " + until.Format("Jan 2 15:04")
 }
 
 // trunc puts s on one line and cuts it to n characters.
