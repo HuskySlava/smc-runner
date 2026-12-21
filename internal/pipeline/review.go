@@ -412,7 +412,7 @@ func cutRunes(s string, n int) string {
 // ---- the answer ----
 
 // Severities of findings, the worst first.
-var Severities =[]string{"high", "medium", "low"}
+var Severities = []string{"high", "medium", "low"}
 
 // checkFindings keeps what holds up against the checkouts in ws, at most
 // maxFindings, most severe first.
@@ -438,7 +438,7 @@ func (e *Engine) checkFindings(id, ws string, fs []state.Finding) []state.Findin
 			continue
 		}
 		f.Files = files
-		if !slices.Contains(Severities,f.Severity) {
+		if !slices.Contains(Severities, f.Severity) {
 			f.Severity = "low"
 		}
 		sum := sha256.Sum256([]byte(f.Repo + "\x00" + strings.ToLower(f.Title) + "\x00" + files[0].Path))
