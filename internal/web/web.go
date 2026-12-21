@@ -693,22 +693,24 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 	snap := p.Snapshot()
 	d := reportData{Proj: p.Name}
 	all := map[string]*stepStat{}
+	count := func(m map[string]*stepStat, run state.Run) {
+		st := m[run.Step]
+		if st == nil {
+			st = &stepStat{Step: run.Step}
+			m[run.Step] = st
+		}
+		st.Runs++
+		st.Turns += run.Turns
+		st.Time += time.Duration(run.DurationMS) * time.Millisecond
+		st.Cost += run.CostUSD
+	}
 	for _, v := range snap.Tasks {
 		tr := taskReport{View: v}
 		runs, _ := p.Store.Runs(v.Task.ID)
 		per := map[string]*stepStat{}
 		for _, run := range runs {
-			for _, m := range []map[string]*stepStat{per, all} {
-				st := m[run.Step]
-				if st == nil {
-					st = &stepStat{Step: run.Step}
-					m[run.Step] = st
-				}
-				st.Runs++
-				st.Turns += run.Turns
-				st.Time += time.Duration(run.DurationMS) * time.Millisecond
-				st.Cost += run.CostUSD
-			}
+			count(per, run)
+			count(all, run)
 			tr.Time += time.Duration(run.DurationMS) * time.Millisecond
 			tr.Cost += run.CostUSD
 			tr.Turns += run.Turns
@@ -726,6 +728,16 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 			d.Done++
 		}
 	}
+	reviews, _ := p.Store.Reviews() // of the whole project: they belong to no task
+	for _, rv := range reviews {
+		runs, _ := p.Store.Runs(state.ReviewID(rv.Number))
+		for _, run := range runs {
+			count(all, run)
+			d.Time += time.Duration(run.DurationMS) * time.Millisecond
+			d.Cost += run.CostUSD
+			d.Turns += run.Turns
+		}
+	}
 	for _, st := range all {
 		d.ByStep = append(d.ByStep, *st)
 	}
@@ -735,7 +747,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 }
 
 func stepOrder(s string) int {
-	for i, n := range []string{"plan", "plan_review", "code", "code_review", "resolve", "commit_message"} {
+	for i, n := range []string{"plan", "plan_review", "code", "code_review", "resolve", "commit_message", "project_review"} {
 		if n == s {
 			return i
 		}

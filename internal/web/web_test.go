@@ -283,6 +283,30 @@ func TestPagesAndApproval(t *testing.T) {
 	waitState(t, hub, "A", state.Done)
 }
 
+func TestReportShowsReviews(t *testing.T) {
+	_, h, hub := setup(t)
+	waitState(t, hub, "A", state.PlanApproval)
+	st := hub.Project("shop").Store
+	if _, err := st.AskReview(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if r, err := st.Review(1); err != nil {
+			t.Fatal(err)
+		} else if r.Status == state.ReviewDone {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("review: %+v", r)
+		}
+	}
+	// The stub's own run costs nothing.
+	if err := st.AddRun(state.Run{TaskID: state.ReviewID(1), Step: config.StepProjectReview, CostUSD: 1.25, Turns: 7}); err != nil {
+		t.Fatal(err)
+	}
+	_, body := get(t, h, "/p/shop/report")
+	wantIn(t, body, "<b>$1.25</b><span>est. cost</span>", "<tr><td>project review</td><td>2</td><td>0s</td><td>7</td><td>$1.25</td></tr>")
+}
+
 // The task id in a log or plan address must not lead out of the task's folder.
 func TestHumanTaskPage(t *testing.T) {
 	s, h, hub := setup(t)

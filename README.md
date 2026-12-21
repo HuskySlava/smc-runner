@@ -103,6 +103,7 @@ smart-assistant/
   backend/   frontend/          # repos (each with an origin on a code host)
   .smc/
     project.yaml                # `smc init smart-assistant` writes a sample
+    SPEC.md                     # optional: what the project is, for the project review
     tasks/CT-1738.md            # one file per task
     prompts/                    # optional overrides of the built-in step prompts
 ```
@@ -187,11 +188,12 @@ smc run <project>            # one project, in the terminal
 smc pause | resume <project> # stop starting new work; go on (also while smc serve runs)
 smc status | show | approve | decline [-m] | retry [-m] | cancel   # terminal approvals
 smc done <project> <task>    # mark a human task as done
+smc review <project> [n]     # ask for a review of the whole project; with a number, print that review
 ```
 
 **A new project starts paused.** Its page shows the gantt and any problems, such as an unknown dependency, and nothing runs until you press **Start** (or use `smc resume`). You can add, edit and remove task files meanwhile. `smc run` starts a new project right away, the whole project even if you name one task. A project that already has a history isn't paused by an upgrade.
 
-**Pause** on a project's page is a brake: nothing new starts, not even a merge. What already runs finishes and is saved: an AI step, or the checks with the push and draft PR after them. Then each task stops, and after **Resume** it goes on exactly where it was. You can still approve, decline, retry and cancel; approvals are picked up after Resume. The pause survives a restart, and other projects keep running. `smc run` on a project you paused says so and stops. A pause at the very moment of a merge can come too late for that merge.
+**Pause** on a project's page is a brake: nothing new starts, not even a merge. What already runs finishes and is saved: an AI step, or the checks with the push and draft PR after them. Then each task stops, and after **Resume** it goes on exactly where it was. You can still approve, decline, retry and cancel; approvals are picked up after Resume. The pause survives a restart, and other projects keep running. `smc run` on a project you paused says so and stops, unless you asked for a [project review](#project-review). A pause at the very moment of a merge can come too late for that merge.
 
 On a public repo, plans (in the PR description) and AI reviews (PR comments) are public too.
 
@@ -212,6 +214,32 @@ When you decline, your note wins over the step's default rules and is read liter
 Stop with Ctrl-C at any time. Running it again continues where it stopped.
 
 `smc version` shows which commit you run. To go back to an older one: `git checkout <commit> && make install`. If a newer smc changed the format of a project's `state.db`, an older one refuses to open that project instead of damaging it.
+
+## Project review
+
+The AI review of a task sees only that task, so it can't see flaws between tasks. A project review reads the merged code of every repo, with the whole gantt in view, and reports what doesn't fit together.
+
+```sh
+smc review <project>      # asks for a review and prints its number
+smc review <project> 3    # prints review 3: its status, summary and findings
+```
+
+- **Who runs it:** a running `smc serve` or `smc run <project>`, or the next one you start. One review at a time per project. It counts against the step limits and waits while work is paused on the Claude usage limit. It also runs while you have the project paused.
+- **The spec:** write `.smc/SPEC.md` to say what the project is, how its repos fit together, what matters most, and what is out of scope. `smc init` writes a template: fill it in, because the review gets the file as it is. smc never changes it, and without it the review still runs.
+- **What it reads:** each repo's base branch as it is on `origin`, in a temporary checkout in `.smc/review/`. It can only read. It also gets the task files and the findings of earlier reviews, so it doesn't repeat them.
+- **Model:** `fable`, with 60 turns and a $10 budget. Change it under `steps:` in `project.yaml`:
+
+  ```yaml
+  steps:
+    project_review:
+      model: opus
+  ```
+
+- **Prompt:** `.smc/prompts/project-review.md` replaces the built-in one.
+- **Findings stay on this computer.** They are saved in the project's `state.db` and are never sent to the code host, put in a PR, or given to the steps that work on tasks. Only the next project review sees them.
+- **If it fails** or smc stops during it, the review is marked failed with the reason. Ask for a new one.
+
+Its cost has its own line in the report, and its log is in `.smc/logs/_review/<n>/`.
 
 ## Notifications
 

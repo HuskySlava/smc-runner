@@ -232,6 +232,7 @@ func (s *Store) changed(err error) error {
 // 3 added the pause, which an older smc would ignore.
 // 4 added Task.CatchUpChecks: an older smc would drop it and merge unchecked.
 // 5 added the Human state, which an older smc doesn't know.
+// The reviews and findings tables needed no bump: an older smc leaves them alone.
 const DataVersion = 5
 
 const schema = `
@@ -250,6 +251,13 @@ CREATE TABLE IF NOT EXISTS jira_moves (task_id TEXT, stage INTEGER, from_status 
 CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY, task_id TEXT, why TEXT, started_at TEXT, ended_at TEXT);
 CREATE TABLE IF NOT EXISTS processes (id INTEGER PRIMARY KEY, started_at TEXT, seen_at TEXT);
 CREATE TABLE IF NOT EXISTS pause (id INTEGER PRIMARY KEY CHECK (id = 1), kind TEXT NOT NULL, since TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews (number INTEGER PRIMARY KEY, asked_at TEXT NOT NULL,
+	started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+	cost_usd REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, review INTEGER NOT NULL, key TEXT NOT NULL,
+	title TEXT NOT NULL, repo TEXT NOT NULL, severity TEXT NOT NULL, files TEXT NOT NULL, tasks TEXT NOT NULL,
+	problem TEXT NOT NULL, fix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', task_id TEXT NOT NULL DEFAULT '');
 `
 
 // Kinds in the pause table's only row.

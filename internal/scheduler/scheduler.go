@@ -33,26 +33,27 @@ type Project struct {
 	Store  *state.Store
 	Engine *pipeline.Engine
 
-	mu       sync.Mutex
-	tasks    []*task.Task
-	byID     map[string]*task.Task
-	loadErr  error
-	problems map[string]string // task id → why it can't be scheduled
-	running  map[string]bool
-	cancels  map[string]context.CancelFunc
-	failed   map[string]failure // tasks whose last run ended with a tool error
-	stopped  chan struct{}      // closed and replaced whenever a task stops
-	process  int64              // this run's row in the store while tracked, else 0
-	jiraBusy bool               // a pass over the Jira issues is running
-	jiraWait map[string]jiraWait
-	jiraURL  string
-	now      func() time.Time
-	onChange func(project string) // nil = nobody listens
-	seen     map[string]string    // task id → its state at the last Tick; only Tick uses it
-	seenHold *state.Pause         // the pause at the last Tick, empty if none; only Tick uses it
-	log      *ring
-	wake     chan struct{}
-	wg       sync.WaitGroup
+	mu        sync.Mutex
+	tasks     []*task.Task
+	byID      map[string]*task.Task
+	loadErr   error
+	problems  map[string]string // task id → why it can't be scheduled
+	running   map[string]bool
+	cancels   map[string]context.CancelFunc
+	failed    map[string]failure // tasks whose last run ended with a tool error
+	stopped   chan struct{}      // closed and replaced whenever a task stops
+	process   int64              // this run's row in the store while tracked, else 0
+	reviewing bool               // a project review runs, or waits for usage
+	jiraBusy  bool               // a pass over the Jira issues is running
+	jiraWait  map[string]jiraWait
+	jiraURL   string
+	now       func() time.Time
+	onChange  func(project string) // nil = nobody listens
+	seen      map[string]string    // task id → its state at the last Tick; only Tick uses it
+	seenHold  *state.Pause         // the pause at the last Tick, empty if none; only Tick uses it
+	log       *ring
+	wake      chan struct{}
+	wg        sync.WaitGroup
 }
 
 // failure is a task that smc itself failed on (the store, a file), and when to
@@ -225,6 +226,11 @@ func (p *Project) changed() {
 // Run schedules until ctx is done, then waits for running tasks to stop.
 func (p *Project) Run(ctx context.Context) {
 	defer p.Track()()
+	// Left over if smc stopped in the middle of a review.
+	if err := p.Store.InterruptReviews(p.now()); err != nil {
+		p.log.add("error: " + err.Error())
+	}
+	p.Engine.CleanReviews()
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {
@@ -247,6 +253,7 @@ func (p *Project) Tick(ctx context.Context) {
 	p.mu.Unlock()
 	p.refreshJira(ctx, tasks, loadOK)
 	pause, pauseErr := p.lookAtPause()
+	p.startReview(ctx, tasks) // also while paused: I asked for it
 
 	for _, t := range tasks {
 		if ctx.Err() != nil {
@@ -548,6 +555,42 @@ func (p *Project) start(ctx context.Context, t *task.Task) {
 		p.mu.Unlock()
 		p.changed()
 		p.Wake() // dependents may be able to move now
+	}()
+}
+
+// startReview runs the project review I asked for, unless one is running.
+func (p *Project) startReview(ctx context.Context, tasks []*task.Task) {
+	p.mu.Lock()
+	busy := p.reviewing
+	p.mu.Unlock()
+	if busy || ctx.Err() != nil {
+		return
+	}
+	n, err := p.Store.AskedReview()
+	if err != nil {
+		p.log.add("error: " + err.Error())
+		return
+	}
+	if n == 0 {
+		return
+	}
+	p.mu.Lock()
+	p.reviewing = true
+	p.mu.Unlock()
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		err := p.Engine.Review(ctx, n, tasks)
+		p.mu.Lock()
+		p.reviewing = false
+		p.mu.Unlock()
+		p.changed()
+		switch {
+		case err == nil:
+			p.Wake()
+		case ctx.Err() == nil: // no Wake: what is still asked for waits for the next tick
+			p.log.add(fmt.Sprintf("review %d: error: %v", n, err))
+		}
 	}()
 }
 
