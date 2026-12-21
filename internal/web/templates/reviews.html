@@ -1,0 +1,17 @@
+{{define "reviews.html"}}{{template "head" .}}
+{{with .Data}}
+<h1>Reviews · {{.Proj}}</h1>
+<section id="reviews" data-live>
+  {{if .Reviews}}
+  <table>
+    <thead><tr><th>Review</th><th>Status</th><th>Asked</th><th>Time</th><th>Model</th><th>Cost</th><th>Findings</th></tr></thead>
+    <tbody>
+    {{range .Reviews}}
+    <tr><td><a href="/p/{{$.Data.Proj}}/reviews/{{.Number}}">Review {{.Number}}</a></td><td><span class="badge {{.Class}}">{{.Status}}</span></td><td>{{when .Asked}}</td><td>{{.Time}}</td><td>{{.Model}}</td><td>{{money .CostUSD}}</td><td>{{if eq .Status "done"}}{{.Found}}{{else}}—{{end}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="muted">No reviews yet. Press <b>Review project</b> on the project's page.</p>{{end}}
+</section>
+{{end}}
+{{template "foot" .}}{{end}}

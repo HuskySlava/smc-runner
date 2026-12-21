@@ -232,7 +232,8 @@ func (s *Store) changed(err error) error {
 // 3 added the pause, which an older smc would ignore.
 // 4 added Task.CatchUpChecks: an older smc would drop it and merge unchecked.
 // 5 added the Human state, which an older smc doesn't know.
-// The reviews and findings tables needed no bump: an older smc leaves them alone.
+// The reviews and findings tables needed no bump, nor did reviews.seen_at and
+// findings.note: an older smc leaves them alone.
 const DataVersion = 5
 
 const schema = `
@@ -254,10 +255,11 @@ CREATE TABLE IF NOT EXISTS pause (id INTEGER PRIMARY KEY CHECK (id = 1), kind TE
 CREATE TABLE IF NOT EXISTS reviews (number INTEGER PRIMARY KEY, asked_at TEXT NOT NULL,
 	started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
 	reason TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
-	cost_usd REAL NOT NULL DEFAULT 0);
+	cost_usd REAL NOT NULL DEFAULT 0, seen_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, review INTEGER NOT NULL, key TEXT NOT NULL,
 	title TEXT NOT NULL, repo TEXT NOT NULL, severity TEXT NOT NULL, files TEXT NOT NULL, tasks TEXT NOT NULL,
-	problem TEXT NOT NULL, fix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', task_id TEXT NOT NULL DEFAULT '');
+	problem TEXT NOT NULL, fix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', task_id TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT '');
 `
 
 // Kinds in the pause table's only row.
@@ -293,6 +295,12 @@ func prepare(db *sql.DB) error {
 	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
+	// The first smc with reviews made these tables without the columns.
+	for _, c := range [][2]string{{"reviews", "seen_at"}, {"findings", "note"}} {
+		if err := addColumn(db, c[0], c[1]); err != nil {
+			return err
+		}
+	}
 	// Only a project with no history starts paused. Decided once, here: a
 	// command such as `smc cancel` can save a task before the first run.
 	if _, err := db.Exec(`INSERT OR IGNORE INTO pause (id, kind, since)
@@ -304,6 +312,25 @@ func prepare(db *sql.DB) error {
 		return err
 	}
 	return nil
+}
+
+// addColumn adds a text column to a table that doesn't have it yet.
+func addColumn(db *sql.DB, table, column string) error {
+	has := func() (bool, error) {
+		var n int
+		err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n)
+		return n > 0, err
+	}
+	if ok, err := has(); ok || err != nil {
+		return err
+	}
+	_, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` TEXT NOT NULL DEFAULT ''`)
+	if err != nil {
+		if ok, _ := has(); ok { // another process was faster
+			return nil
+		}
+	}
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }

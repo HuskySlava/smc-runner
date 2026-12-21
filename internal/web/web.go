@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"smc-runner/internal/config"
 	"smc-runner/internal/pipeline"
 	"smc-runner/internal/scheduler"
 	"smc-runner/internal/state"
@@ -59,6 +61,11 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /p/{proj}/report", s.report)
 	mux.HandleFunc("POST /p/{proj}/pause", s.pause)
 	mux.HandleFunc("POST /p/{proj}/resume", s.resume)
+	mux.HandleFunc("POST /p/{proj}/reviews", s.askReview)
+	mux.HandleFunc("GET /p/{proj}/reviews", s.reviews)
+	mux.HandleFunc("GET /p/{proj}/reviews/{n}", s.review)
+	mux.HandleFunc("GET /p/{proj}/reviews/{n}/log/{file}", s.reviewLog)
+	mux.HandleFunc("POST /p/{proj}/reviews/{n}/findings/{id}/{action}", s.findingAction)
 	mux.HandleFunc("GET /p/{proj}/t/{id}", s.task)
 	mux.HandleFunc("GET /p/{proj}/t/{id}/live", s.live)
 	mux.HandleFunc("GET /p/{proj}/t/{id}/plan/{file}", s.planFile)
@@ -246,6 +253,8 @@ type projectData struct {
 	Banners   []banner
 	Gantt     ganttData
 	Approvals string
+	Review    reviewButton
+	NoSpec    bool // the project has no .smc/SPEC.md
 }
 
 func (s *Server) projectOr404(w http.ResponseWriter, r *http.Request) *scheduler.Project {
@@ -276,11 +285,17 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 	d := projectData{Snap: snap, Approvals: "plan " + ap.Plan + ", code " + ap.Code, Counts: countTasks(snap.Tasks),
 		Gantt: buildGantt(snap.Name, snap.Tasks, tl, ap.Plan == "auto", ap.Code == "auto", now)}
 	d.Usage, _ = s.usage()
+	d.Review = newReviewButton(snap.Review, p.Cfg.Steps[config.StepProjectReview].Model, now)
+	_, err = os.Stat(config.SpecPath(p.Dir()))
+	d.NoSpec = errors.Is(err, os.ErrNotExist)
 	if b := pauseBanner(snap, now); b != nil {
 		b.Token = s.token
 		d.Banners = append(d.Banners, *b)
 	}
 	if b := limitBanner(snap.Tasks, now); b != nil {
+		d.Banners = append(d.Banners, *b)
+	}
+	if b := reviewBanner(snap); b != nil {
 		d.Banners = append(d.Banners, *b)
 	}
 	pg.Data = d
@@ -495,9 +510,20 @@ func (s *Server) logFile(w http.ResponseWriter, r *http.Request) {
 	if p == nil {
 		return
 	}
-	id, name := r.PathValue("id"), r.PathValue("file")
-	path, ok := safeFile(pipeline.LogDir(p.Dir(), id), name)
-	if !ok || !knownTask(p, id) {
+	id := r.PathValue("id")
+	if !knownTask(p, id) {
+		http.NotFound(w, r)
+		return
+	}
+	s.showLog(w, r, p, pipeline.LogDir(p.Dir(), id), id, []crumb{{id, "/p/" + p.Name + "/t/" + id}})
+}
+
+// showLog shows the log file that the address names, from dir only. owner and
+// crumbs say whose log it is.
+func (s *Server) showLog(w http.ResponseWriter, r *http.Request, p *scheduler.Project, dir, owner string, crumbs []crumb) {
+	name := r.PathValue("file")
+	path, ok := safeFile(dir, name)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -506,15 +532,15 @@ func (s *Server) logFile(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, path)
 		return
 	}
-	d := logData{Proj: p.Name, ID: id, File: name}
+	d := logData{Proj: p.Name, ID: owner, File: name}
 	if strings.HasSuffix(name, ".jsonl") {
 		d.Entries = summarize(path)
 	} else {
 		b, _ := os.ReadFile(path)
 		d.Raw = string(b)
 	}
-	s.render(w, r, "log.html", page{Title: name + " · " + id,
-		Crumbs: []crumb{{p.Name, "/p/" + p.Name}, {id, "/p/" + p.Name + "/t/" + id}, {name, ""}}, Data: d})
+	s.render(w, r, "log.html", page{Title: name + " · " + owner,
+		Crumbs: slices.Concat([]crumb{{p.Name, "/p/" + p.Name}}, crumbs, []crumb{{name, ""}}), Data: d})
 }
 
 // summarize turns a stream-json log into readable steps.

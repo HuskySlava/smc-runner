@@ -42,6 +42,47 @@ func TestParseJiraLinkAllowsEmptyBody(t *testing.T) {
 	}
 }
 
+func TestCheckID(t *testing.T) {
+	for _, id := range []string{"A", "CT-12", "SMC-R3-1", "BE-12-apply", "a_b.c", "7", strings.Repeat("a", 64)} {
+		if err := CheckID(id); err != nil {
+			t.Errorf("%s: %v", id, err)
+		}
+	}
+	for _, id := range []string{"", " ", "A B", "../x", "a/b", `a\b`, "a..b", ".hidden", "-x", "_review", "A.", "A.lock", "é", "A\n", "A~1", strings.Repeat("a", 65)} {
+		if err := CheckID(id); err == nil {
+			t.Errorf("%q: want error", id)
+		}
+	}
+}
+
+func TestFormat(t *testing.T) {
+	for _, tt := range []struct {
+		title, wantTitle, body, wantBody string
+		deps                             []string
+	}{
+		{"Security", "Security", "Do it.", "Do it.", nil},
+		{`It's "quoted": # yes`, `It's "quoted": # yes`, "a\r\nb\n", "a\nb", []string{"A-1", "2"}},
+		{"two\n---\nlines", "two --- lines", "---\nid: other\n---\nx", "---\nid: other\n---\nx", nil},
+		{"</script>", "</script>", "</script>\n\n---\n", "</script>\n\n---", nil},
+		{strings.Repeat("long word ", 40), strings.TrimSpace(strings.Repeat("long word ", 40)), "x", "x", nil},
+	} {
+		data, err := Format("7", tt.title, "app", tt.deps, tt.body)
+		if err != nil {
+			t.Errorf("%q: %v", tt.title, err)
+			continue
+		}
+		tk, err := Parse("7.md", data)
+		if err != nil || tk.ID != "7" || tk.Title != tt.wantTitle || tk.Repo != "app" || tk.Body != tt.wantBody || strings.Join(tk.DependsOn, ",") != strings.Join(tt.deps, ",") {
+			t.Errorf("got %+v %v from:\n%s", tk, err, data)
+		}
+	}
+	for name, f := range map[string][3]string{"no title": {" ", "app", "x"}, "no repo": {"T", "", "x"}, "no body": {"T", "app", " "}} {
+		if data, err := Format("A", f[0], f[1], nil, f[2]); err == nil {
+			t.Errorf("%s: want error, got:\n%s", name, data)
+		}
+	}
+}
+
 func TestLoadDirDuplicate(t *testing.T) {
 	dir := t.TempDir()
 	f := "---\nid: X\ntitle: T\nrepo: r\n---\nbody\n"

@@ -76,6 +76,9 @@ type banner struct {
 
 	// If Action is set, a button posts to it.
 	Action, Button, Token string
+
+	// Else, if URL is set, a link with the text Link goes there.
+	URL, Link string
 }
 
 // pauseBanner says that the project is paused or not started, or is nil. The
@@ -94,6 +97,25 @@ func pauseBanner(snap scheduler.Snapshot, now time.Time) *banner {
 		b.Text += " · 1 step still finishing"
 	} else if n > 1 {
 		b.Text += fmt.Sprintf(" · %d steps still finishing", n)
+	}
+	return b
+}
+
+// reviewBanner says how the last project review ended until I open its page,
+// or is nil.
+func reviewBanner(snap scheduler.Snapshot) *banner {
+	r := snap.Review.Last
+	if r == nil || !r.SeenAt.IsZero() {
+		return nil
+	}
+	b := &banner{Class: "you", Text: fmt.Sprintf("Review %d %s", r.Number, snap.Review.Result()),
+		URL: fmt.Sprintf("/p/%s/reviews/%d", url.PathEscape(snap.Name), r.Number), Link: "Open the review"}
+	switch {
+	case r.Status == state.ReviewFailed:
+		b.Class = "bad"
+		b.Text += ": " + trunc(200, r.Reason)
+	case snap.Review.Found == 0:
+		b.Class = "ok"
 	}
 	return b
 }
