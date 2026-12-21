@@ -110,9 +110,10 @@ const (
 	StepCode          = "code"
 	StepCodeReview    = "code_review"
 	StepCommitMessage = "commit_message"
+	StepProjectReview = "project_review" // of the whole project, not of a task
 )
 
-var StepNames = []string{StepPlan, StepPlanReview, StepCode, StepCodeReview, StepCommitMessage}
+var StepNames = []string{StepPlan, StepPlanReview, StepCode, StepCodeReview, StepCommitMessage, StepProjectReview}
 
 var stepDefaults = map[string]Step{
 	StepPlan:          {Model: "opus", MaxTurns: 40, MaxBudgetUSD: 5},
@@ -120,6 +121,7 @@ var stepDefaults = map[string]Step{
 	StepCode:          {Model: "opus", MaxTurns: 100, MaxBudgetUSD: 15},
 	StepCodeReview:    {Model: "opus", MaxTurns: 40, MaxBudgetUSD: 5},
 	StepCommitMessage: {Model: "haiku", MaxTurns: 3, MaxBudgetUSD: 0.2},
+	StepProjectReview: {Model: "fable", MaxTurns: 60, MaxBudgetUSD: 10},
 }
 
 // GlobalPath is where the global config lives.
@@ -158,6 +160,9 @@ func LoadGlobal(path string) (*Global, error) {
 
 // SMCDir is the project's working folder.
 func SMCDir(projectDir string) string { return filepath.Join(projectDir, ".smc") }
+
+// SpecPath is the project's spec. I write it; smc only reads it.
+func SpecPath(projectDir string) string { return filepath.Join(SMCDir(projectDir), "SPEC.md") }
 
 // LoadProject reads <dir>/.smc/project.yaml and fills defaults.
 func LoadProject(dir string) (*Project, error) {

@@ -267,6 +267,118 @@ func TestPauseCommands(t *testing.T) {
 	run(true, "")
 }
 
+func TestReviewCommands(t *testing.T) {
+	dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
+	st, err := state.Open(filepath.Join(config.SMCDir(dir), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var out bytes.Buffer
+	if err := askReview(&out, dir); err != nil || !strings.Contains(out.String(), "review 1 (a running smc picks it up)") {
+		t.Fatalf("%v, printed %q", err, out.String())
+	}
+	if err := askReview(io.Discard, dir); err == nil || !strings.Contains(err.Error(), "review 1 is already asked for") {
+		t.Fatalf("got %v", err)
+	}
+	show := func(wants ...string) {
+		t.Helper()
+		out.Reset()
+		if err := showReview(&out, dir, "1"); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range wants {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("missing %q in:\n%s", want, out.String())
+			}
+		}
+	}
+	show("review 1: asked")
+	if strings.Contains(out.String(), "started") || strings.Contains(out.String(), "finding") {
+		t.Errorf("it didn't run yet:\n%s", out.String())
+	}
+	if err := st.StartReview(1, "fable", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.AddRun(state.Run{TaskID: state.ReviewID(1), CostUSD: 1.25})
+	if err := st.FinishReview(1, state.ReviewDone, "", "Mostly fits.", []state.Finding{{
+		Title: "Token name", Repo: "app", Severity: "high", Files: []state.FindingFile{{Path: "a.go", Line: 12}, {Path: "b.go"}},
+		Tasks: []string{"A", "B"}, Problem: "They differ.", Fix: "Use one.",
+	}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	show("review 1: done", "started:", "ended:", "fable", "$1.25", "Mostly fits.", "1 finding(s)",
+		"1. high: Token name (repo app, open)", "a.go:12\n", "b.go\n", "tasks: A, B", "They differ.", "Use one.")
+
+	for num, want := range map[string]string{"7": "no review 7", "x": "not a review number"} {
+		if err := showReview(io.Discard, dir, num); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v", num, err)
+		}
+	}
+}
+
+// `smc run` on a project I paused stops, unless I asked for a review.
+func TestRunPausedProjectForReview(t *testing.T) {
+	dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
+	st, err := state.Open(filepath.Join(config.SMCDir(dir), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	run := func(want bool, text string) {
+		t.Helper()
+		var out bytes.Buffer
+		ok, err := mayRunProject(&out, st, dir)
+		if err != nil || ok != want || !strings.Contains(out.String(), text) {
+			t.Fatalf("got %v %v, printed %q; want %v, %q", ok, err, out.String(), want, text)
+		}
+	}
+	run(true, "") // new: running it starts it
+	if err := pause(io.Discard, dir); err != nil {
+		t.Fatal(err)
+	}
+	run(false, "paused by you since")
+	if err := askReview(io.Discard, dir); err != nil {
+		t.Fatal(err)
+	}
+	run(true, "only review 1 runs")
+	if p, err := st.Paused(); p == nil || err != nil {
+		t.Fatalf("the tasks must stay paused: %+v %v", p, err)
+	}
+}
+
+func TestInitWritesSpec(t *testing.T) {
+	dir := t.TempDir()
+	if err := initProject(dir); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(config.SpecPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(string(b), "\n## ")[1:]
+	for i, want := range []string{"What it is", "How the repos fit together", "What matters most", "Out of scope"} {
+		if len(parts) != 4 {
+			t.Fatalf("%d headings in:\n%s", len(parts), b)
+		}
+		if lines := strings.Split(strings.TrimSpace(parts[i]), "\n"); lines[0] != want || len(lines) != 2 {
+			t.Errorf("want %q with one line under it, got %q", want, lines)
+		}
+	}
+
+	dir = t.TempDir()
+	os.MkdirAll(config.SMCDir(dir), 0o755)
+	if err := os.WriteFile(config.SpecPath(dir), []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := initProject(dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(config.SpecPath(dir)); string(b) != "mine" {
+		t.Fatalf("my spec was changed:\n%s", b)
+	}
+}
+
 func TestRetryResetsConflictTries(t *testing.T) {
 	dir := newProject(t, "repos:\n  app: {host: github}\n", nil)
 	st, err := state.Open(filepath.Join(config.SMCDir(dir), "state.db"))

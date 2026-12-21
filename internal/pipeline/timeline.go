@@ -50,6 +50,16 @@ type Blocker struct {
 	MergedAt time.Time // zero = not merged
 }
 
+// MergedAt is when the task was done, or zero.
+func MergedAt(ev []state.Event) time.Time {
+	for _, e := range ev {
+		if e.Kind == "state" && e.Detail == state.Done {
+			return e.At
+		}
+	}
+	return time.Time{}
+}
+
 // forever stands for "still going on" inside this file, so ends compare.
 var forever = time.Unix(1<<40, 0)
 

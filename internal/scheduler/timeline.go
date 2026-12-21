@@ -52,21 +52,11 @@ func (p *Project) Timeline() (Timeline, error) {
 	for _, t := range tasks {
 		var blockers []pipeline.Blocker
 		for _, id := range t.DependsOn {
-			blockers = append(blockers, pipeline.Blocker{ID: id, MergedAt: mergedAt(events[id])})
+			blockers = append(blockers, pipeline.Blocker{ID: id, MergedAt: pipeline.MergedAt(events[id])})
 		}
 		tl.Tasks[t.ID] = pipeline.Phases(events[t.ID], waits[t.ID], blockers, tl.Off, p.Cfg.Retries.CodeFix, now)
 	}
 	return tl, nil
-}
-
-// mergedAt is when the task was done, or zero.
-func mergedAt(ev []state.Event) time.Time {
-	for _, e := range ev {
-		if e.Kind == "state" && e.Detail == state.Done {
-			return e.At
-		}
-	}
-	return time.Time{}
 }
 
 // Track records that smc is running the project, until stop is called. The

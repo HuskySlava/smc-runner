@@ -51,6 +51,7 @@ type Engine struct {
 	// Set it before the first Advance. It must not block.
 	OnStep func()
 
+	defaults   sync.Once
 	outMu      sync.Mutex
 	mergeLocks sync.Map // repo dir → *sync.Mutex: one merge at a time per repo
 	current    sync.Map // task id → Current
@@ -108,7 +109,10 @@ func (e *Engine) checkPause() error {
 
 // untilPaused returns a context for a wait, which also ends when the project
 // is paused. Pass the wait's error through pausedErr, then call stop.
-func (e *Engine) untilPaused(ctx context.Context) (_ context.Context, stop func()) {
+func (e *Engine) untilPaused(ctx context.Context, id string) (_ context.Context, stop func()) {
+	if isReview(id) {
+		return context.WithCancel(ctx)
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	go func() {
 		t := time.NewTicker(pausePoll)
@@ -154,16 +158,24 @@ func (e errStuck) Error() string { return e.reason }
 
 func stuck(format string, a ...any) error { return errStuck{fmt.Sprintf(format, a...)} }
 
+// setDefaults fills in Now and Sleep, once: tasks and a review may start at
+// the same time.
+func (e *Engine) setDefaults() {
+	e.defaults.Do(func() {
+		if e.Now == nil {
+			e.Now = time.Now
+		}
+		if e.Sleep == nil {
+			e.Sleep = sleepCtx
+		}
+	})
+}
+
 // Advance runs the task until it waits for me, needs me, or is done, and
 // returns its state. ErrPaused means the project is paused; any other error,
 // that the tool itself failed (store, ctx).
 func (e *Engine) Advance(ctx context.Context, t *task.Task) (*state.Task, error) {
-	if e.Now == nil {
-		e.Now = time.Now
-	}
-	if e.Sleep == nil {
-		e.Sleep = sleepCtx
-	}
+	e.setDefaults()
 	s, err := e.Store.Get(t.ID)
 	if err != nil {
 		return nil, err
@@ -1054,9 +1066,11 @@ func (e *Engine) run(ctx context.Context, id, step string, st claude.Step) (*cla
 		if err := e.acquire(ctx, id); err != nil {
 			return nil, err
 		}
-		if err := e.checkPause(); err != nil {
-			e.release()
-			return nil, err
+		if !isReview(id) {
+			if err := e.checkPause(); err != nil {
+				e.release()
+				return nil, err
+			}
 		}
 		e.say("%s: %s (%s)…", id, step, st.Model)
 		start := e.Now()
@@ -1128,7 +1142,7 @@ func (e *Engine) pause(ctx context.Context, id string, until time.Time, why stri
 	e.Usage.recordHit(LimitHit{At: e.Now(), Until: until, Why: why})
 	defer e.startWait(id, waitUsage, until)()
 	e.Usage.enter(until.Add(time.Minute))
-	ctx, stop := e.untilPaused(ctx)
+	ctx, stop := e.untilPaused(ctx, id)
 	defer stop()
 	err := pausedErr(ctx, e.Sleep(ctx, until.Sub(e.Now())+time.Minute))
 	e.Usage.leave(err == nil)
@@ -1183,7 +1197,7 @@ func (e *Engine) setWaiting(id string, w *Waiting) {
 // acquire takes a slot in every limiter, waiting for a free one.
 func (e *Engine) acquire(ctx context.Context, id string) error {
 	defer e.startWait(id, waitSlot, time.Time{})()
-	ctx, stop := e.untilPaused(ctx)
+	ctx, stop := e.untilPaused(ctx, id)
 	defer stop()
 	for i, l := range e.Slots {
 		if err := l.acquire(ctx); err != nil {

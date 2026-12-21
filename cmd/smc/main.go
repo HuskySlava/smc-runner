@@ -19,6 +19,7 @@ import (
 	"slices"
 	"smc-runner/internal/git"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -54,6 +55,8 @@ const usage = `smc - run coding tasks through Claude Code
   smc approve <project-dir> <task-id>   approve the plan or the PR it waits on
   smc decline [-m msg] <project-dir> <task-id>
   smc done    <project-dir> <task-id>   mark a human task as done
+  smc review  <project-dir>             ask for a review of the whole project; a running smc picks it up
+  smc review  <project-dir> <n>         review n: its status, summary and findings
   smc retry   [-m hint] <project-dir> <task-id>   continue a stuck task
   smc cancel  <project-dir> <task-id>
   smc jira    <KEY>                     show a Jira issue and where it can move (changes nothing)
@@ -115,6 +118,13 @@ func main() {
 		err = need(args, 2, func() error { return decide(args[0], args[1], false, *msg) })
 	case "done":
 		err = need(args, 2, func() error { return done(args[0], args[1]) })
+	case "review":
+		switch len(args) {
+		case 1:
+			err = askReview(os.Stdout, args[0])
+		default:
+			err = need(args, 2, func() error { return showReview(os.Stdout, args[0], args[1]) })
+		}
 	case "retry":
 		err = need(args, 2, func() error { return retry(args[0], args[1], *msg) })
 	case "cancel":
@@ -382,6 +392,26 @@ func mayRun(out io.Writer, st *state.Store, dir string) (bool, error) {
 	return false, nil
 }
 
+// mayRunProject is mayRun for a whole project: a review I asked for runs also
+// while I paused the project.
+func mayRunProject(out io.Writer, st *state.Store, dir string) (bool, error) {
+	p, err := st.Paused()
+	if err != nil {
+		return false, err
+	}
+	if p != nil && !p.New {
+		n, err := st.AskedReview()
+		if err != nil {
+			return false, err
+		}
+		if n > 0 {
+			fmt.Fprintf(out, "%s\nonly review %d runs; the tasks stay paused\n", pauseText(p, dir), n)
+			return true, nil
+		}
+	}
+	return mayRun(out, st, dir)
+}
+
 // pauseText says why the project starts nothing and how to go on.
 func pauseText(p *state.Pause, dir string) string {
 	if p.New {
@@ -484,7 +514,7 @@ func runProject(cfgPath, dir string) error {
 		return err
 	}
 	defer p.Close()
-	if ok, err := mayRun(os.Stdout, p.Store, dir); !ok {
+	if ok, err := mayRunProject(os.Stdout, p.Store, dir); !ok {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -561,6 +591,84 @@ func done(dir, id string) error {
 		return err
 	}
 	fmt.Printf("%s marked done (a running smc picks it up)\n", id)
+	return nil
+}
+
+// askReview asks for a review of the whole project.
+func askReview(out io.Writer, dir string) error {
+	p, err := openProject(dir)
+	if err != nil {
+		return err
+	}
+	defer p.store.Close()
+	n, err := p.store.AskReview(time.Now())
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "asked for review %d (a running smc picks it up)\n", n)
+	return nil
+}
+
+// showReview prints a review and its findings.
+func showReview(out io.Writer, dir, num string) error {
+	n, err := strconv.Atoi(num)
+	if err != nil {
+		return fmt.Errorf("%q is not a review number", num)
+	}
+	p, err := openProject(dir)
+	if err != nil {
+		return err
+	}
+	defer p.store.Close()
+	r, err := p.store.Review(n)
+	if err != nil {
+		return err
+	}
+	if r == nil {
+		return fmt.Errorf("no review %d in %s", n, dir)
+	}
+	fs, err := p.store.Findings(n)
+	if err != nil {
+		return err
+	}
+	line := func(name, value string) {
+		if value != "" {
+			fmt.Fprintf(out, "%-9s%s\n", name+":", value)
+		}
+	}
+	at := func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		return t.Local().Format("Jan 2 15:04")
+	}
+	fmt.Fprintf(out, "review %d: %s\n", r.Number, r.Status)
+	line("reason", r.Reason)
+	line("asked", at(r.Asked))
+	line("started", at(r.Started))
+	line("ended", at(r.Ended))
+	line("model", r.Model)
+	if r.CostUSD > 0 {
+		line("cost≈", fmt.Sprintf("$%.2f (estimate, not your bill)", r.CostUSD))
+	}
+	if r.Status != state.ReviewDone {
+		return nil
+	}
+	fmt.Fprintf(out, "\n%s\n\n%d finding(s)\n", r.Summary, len(fs))
+	for i, f := range fs {
+		status := f.Status
+		if f.TaskID != "" {
+			status += " " + f.TaskID
+		}
+		fmt.Fprintf(out, "\n%d. %s: %s (repo %s, %s)\n", i+1, f.Severity, f.Title, f.Repo, status)
+		for _, file := range f.Files {
+			fmt.Fprintf(out, "   %s\n", file)
+		}
+		if len(f.Tasks) > 0 {
+			fmt.Fprintf(out, "   tasks: %s\n", strings.Join(f.Tasks, ", "))
+		}
+		fmt.Fprintf(out, "   problem: %s\n   fix: %s\n", f.Problem, f.Fix)
+	}
 	return nil
 }
 
@@ -951,6 +1059,21 @@ retries:
 #     allowed_tools: ["Bash(make *)"]
 `
 
+const sampleSpec = `# Spec
+
+## What it is
+Say in a few sentences what the project does and for whom.
+
+## How the repos fit together
+Say what each repo is for, and what they send each other.
+
+## What matters most
+List what must never break, the most important first.
+
+## Out of scope
+List what the project leaves out on purpose, so a review doesn't report it as missing.
+`
+
 func initProject(dir string) error {
 	smc := config.SMCDir(dir)
 	if _, err := os.Stat(filepath.Join(smc, "project.yaml")); err == nil {
@@ -967,7 +1090,13 @@ func initProject(dir string) error {
 	if err := os.WriteFile(filepath.Join(smc, "GUIDE.md"), guide, 0o644); err != nil {
 		return err
 	}
-	fmt.Printf("created %s\nedit project.yaml, then add task files to %s\n(or ask an AI to read %s and set it up with you)\n",
+	// It may be there before project.yaml is: never write over it.
+	if _, err := os.Lstat(config.SpecPath(dir)); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(config.SpecPath(dir), []byte(sampleSpec), 0o644); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("created %s\nedit project.yaml and SPEC.md, then add task files to %s\n(or ask an AI to read %s and set it up with you)\n",
 		smc, filepath.Join(smc, "tasks"), filepath.Join(smc, "GUIDE.md"))
 	return nil
 }

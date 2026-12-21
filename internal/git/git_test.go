@@ -83,6 +83,46 @@ func TestWorktreeLifecycle(t *testing.T) {
 	}
 }
 
+func TestDetachedWorktree(t *testing.T) {
+	repo := setup(t)
+	mustRun(t, repo, "commit", "-q", "--allow-empty", "-m", "dev")
+	mustRun(t, repo, "push", "-q", "origin", "HEAD:dev")
+	mustRun(t, repo, "reset", "-q", "--hard", "origin/main")
+	wt := filepath.Join(t.TempDir(), "review", "1", "repo")
+	gone := func() {
+		t.Helper()
+		if _, err := os.Stat(wt); !os.IsNotExist(err) {
+			t.Fatalf("still there: %v", err)
+		}
+		if out := mustRun(t, repo, "worktree", "list"); strings.Contains(out, "\n") {
+			t.Fatalf("still listed:\n%s", out)
+		}
+	}
+	for _, breakIt := range []func(){
+		func() {},
+		func() { os.Remove(filepath.Join(wt, ".git")) },     // half-made
+		func() { mustRun(t, repo, "worktree", "lock", wt) }, // as a killed `worktree add` leaves it
+	} {
+		if err := AddDetached(repo, wt, "dev"); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := mustRun(t, wt, "rev-parse", "HEAD"), mustRun(t, repo, "rev-parse", "origin/dev"); got != want {
+			t.Fatalf("at %s, want %s", got, want)
+		}
+		if got := mustRun(t, wt, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+			t.Fatalf("on branch %s", got)
+		}
+		breakIt()
+		if err := RemoveDetached(repo, wt); err != nil {
+			t.Fatal(err)
+		}
+		gone()
+	}
+	if err := RemoveDetached(repo, wt); err != nil {
+		t.Fatalf("removing a missing one should be fine: %v", err)
+	}
+}
+
 func TestHooksDontGetSecrets(t *testing.T) {
 	repo := setup(t)
 	t.Setenv(secret.JiraToken, "tok-should-not-leak")

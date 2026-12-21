@@ -15,12 +15,13 @@ Tasks without dependencies run in parallel. A task is planned once its blockers'
   <repo-b>/
   .smc/
     project.yaml      # you write this
+    SPEC.md           # you write this with the human: what the project is
     tasks/*.md        # you write these: one file per task
     prompts/          # optional overrides of the built-in step prompts
     GUIDE.md          # this file
 ```
 
-Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/`): the tool owns those.
+Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/`, `review/`): the tool owns those.
 
 ## Wizard steps
 
@@ -34,9 +35,10 @@ Don't touch anything else in `.smc/` (`state.db`, `plans/`, `logs/`, `worktrees/
    Each check must exit non-zero on failure and run without prompts. Ask before adding slow ones.
 3. **Approvals.** Ask whether plan and code approval should be `manual` (the human approves on the web page; recommended) or `auto`.
 4. **Write `project.yaml`** (schema below).
-5. **Build the gantt.** Ask what the human wants built: a goal, a spec, or a list. Break it into tasks (rules below), then show the list as `ID · title · repo · after` and ask for changes before writing files.
-6. **Write the task files** and run `smc check` (below).
-7. **Tell the human how to start:** `smc add <project dir>` once, then `smc serve`, and open http://127.0.0.1:7777. A new project starts paused: they check the gantt on its page, then press **Start**. Nothing runs before that.
+5. **Write the spec** with the human, in `.smc/SPEC.md` ("The spec" below).
+6. **Build the gantt.** Ask what the human wants built: a goal, a spec, or a list. Break it into tasks (rules below), then show the list as `ID · title · repo · after` and ask for changes before writing files.
+7. **Write the task files** and run `smc check` (below).
+8. **Tell the human how to start:** `smc add <project dir>` once, then `smc serve`, and open http://127.0.0.1:7777. A new project starts paused: they check the gantt on its page, then press **Start**. Nothing runs before that.
 
 ## Bitbucket setup
 
@@ -83,9 +85,9 @@ jira:                                   # optional: where a task's linked Jira i
   start_status: In Progress             # when coding starts
   review_status: In Review              # when the AI review approved the PR
   merged_status: "off"                  # after the merge
-# steps:                                # optional, per step: plan, plan_review, code, code_review, commit_message
+# steps:                                # optional, per step: plan, plan_review, code, code_review, commit_message, project_review
 #   code:
-#     model: opus                       # default opus; commit_message defaults to haiku
+#     model: opus                       # default opus; commit_message defaults to haiku, project_review to fable
 #     max_turns: 80
 #     max_budget_usd: 5                 # runaway guard (estimate), not a bill
 #     allowed_tools: ["Bash(make *)"]   # extra tools on top of the step's built-in set
@@ -100,6 +102,17 @@ Only for tasks with a `jira` link. The `jira:` values above are the defaults. As
 - Several tasks on one issue: it moves to the start status with the first task, and to the review and merged statuses only when all of them got there. Cancelled tasks don't count.
 - If the board refuses a move, the task page shows a warning with the allowed statuses and smc doesn't try again. If Jira is down, smc tries again later. Neither stops the task.
 - `project.yaml` is read at start: restart smc after changing it.
+
+## The spec
+
+`.smc/SPEC.md` says what the project is. The project review (see "Later changes") checks the merged code against it; smc only reads it. `smc init` wrote a template with four headings. Ask the human about each one and replace the line of guidance under it, in a few sentences or a short list:
+
+- **What it is:** what the project does and for whom.
+- **How the repos fit together:** what each repo is for, and what they send each other.
+- **What matters most:** what must never break, the most important first.
+- **Out of scope:** what is left out on purpose.
+
+Write what the human tells you and don't guess. If they don't want a spec, delete the file: the review also works without it, but would take the template for the spec.
 
 ## Task files
 
@@ -163,3 +176,5 @@ Run `smc check <project dir>`. It prints `ok` or a list of problems: a repo fold
 ## Later changes
 
 Task files can be added or edited at any time, even while the tool runs. A task that isn't coded yet gets re-planned when its file or the text of its Jira issue changes. Don't edit or delete the file of a task that is already coding or merged; add a new task instead.
+
+Once several tasks are merged, `smc review <project dir>` asks for a **project review**: an AI reads the merged code of all repos, with the spec and the whole gantt in view, and reports what the reviews of single tasks can't see. It prints the review's number; a running smc picks it up, also while the project is paused. `smc review <project dir> <n>` prints the summary and the findings. Findings stay on this computer: they never go to the code host, into a PR, or to the steps that work on tasks. Its model is `fable`; `steps.project_review.model` in project.yaml changes it. Keep the spec up to date when the project changes.

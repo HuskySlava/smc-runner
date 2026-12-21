@@ -36,6 +36,21 @@ func TestLoadProjectDefaults(t *testing.T) {
 	}
 }
 
+func TestProjectReviewStep(t *testing.T) {
+	for yaml, model := range map[string]string{
+		"": "fable",
+		"steps:\n  project_review:\n    model: opus\n": "opus",
+	} {
+		p, err := LoadProject(writeProject(t, "repos: {}\n"+yaml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := p.Steps[StepProjectReview]; s.Model != model || s.MaxTurns != 60 || s.MaxBudgetUSD != 10 {
+			t.Errorf("%q: got %+v", yaml, s)
+		}
+	}
+}
+
 func TestConflictLimit(t *testing.T) {
 	for _, c := range []struct {
 		yaml string

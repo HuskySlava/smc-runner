@@ -117,6 +117,33 @@ func RemoveWorktree(repo, path, branch string) error {
 	return nil
 }
 
+// AddDetached creates path at origin/base, on no branch.
+func AddDetached(repo, path, base string) error {
+	unlock, err := lockRepo(repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = Run(repo, "worktree", "add", "--detach", path, "origin/"+base)
+	return err
+}
+
+// RemoveDetached deletes a worktree made by AddDetached, also a half-made one,
+// which `git worktree remove` refuses.
+func RemoveDetached(repo, path string) error {
+	if err := os.RemoveAll(path); err != nil {
+		return err
+	}
+	unlock, err := lockRepo(repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	Run(repo, "worktree", "unlock", path) // a killed `worktree add` leaves it locked, and prune skips it then
+	_, err = Run(repo, "worktree", "prune")
+	return err
+}
+
 // CommitAll stages everything and commits. Returns false if nothing changed.
 func CommitAll(dir, msg string) (bool, error) {
 	if _, err := Run(dir, "add", "-A"); err != nil {
